@@ -1,0 +1,40 @@
+[
+  {
+    "adapter_name": "big-finance-bench",
+    "adapter_builders": [
+      "MichaelCao0 (139663530+MichaelCao0@users.noreply.github.com)"
+    ],
+    "original_benchmark": [
+      {
+        "split": "public-subset",
+        "size": 50,
+        "harness": "agent",
+        "supported_agents": [
+          "big-finance-harness@1.1.0"
+        ],
+        "adaptable": true,
+        "notes": "BigFinanceBench consists of 928 expert-authored items in total; 50 stratified items are publicly released under CC BY 4.0 (RogoAI/big-finance-benchmark). Uses a minimal ReAct harness with web_search, edgar_search, fetch_url, python_exec, and final_answer, graded by a two-judge LLM rubric panel (Gemini 3.1 Pro + Claude Opus 4.7)."
+      }
+    ],
+    "harbor_adapter": [
+      {
+        "split": "public-subset",
+        "adapted_benchmark_size": 50,
+        "parity_benchmark_size": 10,
+        "parity_sampling_rate": 0.2,
+        "registry_benchmark_size": 50,
+        "added_agents": [
+          "big-finance-harness@1.1.0"
+        ],
+        "parity_matching_agents": [
+          "None"
+        ],
+        "parity_unmatching_agents": [
+          "None"
+        ],
+        "parity_costs": null,
+        "notes": "WIP: Pending parity plan confirmation and parity runs on the 10-task stratified --split parity subset (or all 50 public tasks per maintainer guidance)."
+      }
+    ]
+  }
+]

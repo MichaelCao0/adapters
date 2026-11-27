@@ -1,0 +1,66 @@
+# Refer to https://harborframework.com/docs/task-format for more details.
+
+schema_version = "1.0"
+
+# Hand agent outputs to the separate verifier container (see [verifier]).
+artifacts = ["/app/output"]
+
+[task]
+name = "{registry_task_name}"
+description = "BigFinanceBench item {item_id}: answer an expert-authored financial research question with an auditable step-by-step derivation."
+authors = [
+    { name = "Alex Wang", email = "alexwang@rogo.ai" },
+    { name = "Georg Meinhardt" },
+    { name = "Jacob Katz" },
+    { name = "Joseph H. Kim" },
+    { name = "Pratyush K. Chaudhary" },
+    { name = "Chase Blagden" },
+    { name = "Eric Xu" },
+]
+keywords = ["finance", "financial-research", "sec-edgar", "auditability", "llm-as-a-judge", "rubrics"]
+
+[metadata]
+difficulty = "hard"
+category = "finance"
+tags = ["finance", "sec-edgar", "auditability", "rubric-grading"]
+source_item_id = "{item_id}"
+num_rubric_lines = {num_rubric_lines}
+total_rubric_points = {total_rubric_points}
+
+[verifier]
+timeout_sec = {verifier_timeout_sec}
+# Grade in a fresh container so the agent cannot tamper with /opt/bfb-env.
+environment_mode = "separate"
+network_mode = "public"
+
+[verifier.env]
+OPENAI_API_KEY = "${OPENAI_API_KEY:-}"
+ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY:-}"
+GEMINI_API_KEY = "${GEMINI_API_KEY:-}"
+VERCEL_AI_GATEWAY_API_KEY = "${VERCEL_AI_GATEWAY_API_KEY:-}"
+OPENAI_BASE_URL = "${OPENAI_BASE_URL:-}"
+ANTHROPIC_BASE_URL = "${ANTHROPIC_BASE_URL:-}"
+GEMINI_API_BASE = "${GEMINI_API_BASE:-}"
+GOOGLE_GEMINI_BASE_URL = "${GOOGLE_GEMINI_BASE_URL:-}"
+VERTEXAI_PROJECT = "${VERTEXAI_PROJECT:-}"
+VERTEXAI_LOCATION = "${VERTEXAI_LOCATION:-}"
+VERTEX_ANTHROPIC_LOCATION = "${VERTEX_ANTHROPIC_LOCATION:-}"
+VERTEX_DISABLE_DEDICATED = "${VERTEX_DISABLE_DEDICATED:-}"
+BFB_JUDGE_MODELS = "${BFB_JUDGE_MODELS:-}"
+BFB_ORACLE_SHORTCUT = "${BFB_ORACLE_SHORTCUT:-1}"
+
+[agent]
+network_mode = "public"
+timeout_sec = 3600.0
+
+[environment]
+build_timeout_sec = 900.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+network_mode = "public"
+
+[environment.env]
+SERP_API_KEY = "${SERP_API_KEY:-}"
+TAVILY_API_KEY = "${TAVILY_API_KEY:-}"
+SEC_EDGAR_USER_AGENT = "${SEC_EDGAR_USER_AGENT:-}"

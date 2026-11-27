@@ -1,0 +1,23 @@
+# Parity config template for BigFinanceBench (--split parity, 10 stratified tasks).
+# Confirm model, judge panel, and run count with Harbor maintainers before running.
+jobs_dir: jobs
+n_attempts: 1
+timeout_multiplier: 1.0
+n_concurrent_trials: 4
+quiet: false
+
+environment:
+  type: docker
+  # Cloud alternative (recommended for full parity runs; needs DAYTONA_API_KEY):
+  # type: daytona
+  force_build: false
+  delete: true
+
+agents:
+  # Upstream-faithful BigFinanceBench ReAct agent (Scenario 3 parity).
+  # Invoke with: PYTHONPATH="$PWD/src/big-finance-bench/src" harbor run -c src/big-finance-bench/run_big-finance-bench_parity.yaml
+  - import_path: "big_finance_bench.agent:BigFinanceAgent"
+    model_name: openai/gpt-5.4-mini
+
+datasets:
+  - path: datasets/big-finance-bench-parity

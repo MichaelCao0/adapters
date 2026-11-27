@@ -1,0 +1,30 @@
+[
+  {
+    "adapter_name": "big-finance-bench",
+    "agent": "big-finance-harness@1.1.0",
+    "model": "TBD",
+    "date": "2026-11-27",
+    "adapted_benchmark_size": 50,
+    "parity_benchmark_size": 10,
+    "number_of_runs": 3,
+    "notes": "WIP placeholder: parity plan proposed in PR. Populate original, harbor, original_runs, harbor_runs, date, model, and PR links after confirming the parity plan with Harbor maintainers and completing runs on both sides.",
+    "original_parity_repo": "https://github.com/Rogo-Technologies/big-finance-benchmark",
+    "adapter_pr": null,
+    "dataset_pr": null,
+    "parity_pr": null,
+    "metrics": [
+      {
+        "benchmark_name": "BigFinanceBench",
+        "metric": "rubric_score",
+        "original": "TBD",
+        "harbor": "TBD"
+      },
+      {
+        "benchmark_name": "BigFinanceBench",
+        "metric": "final_answer_correct",
+        "original": "TBD",
+        "harbor": "TBD"
+      }
+    ]
+  }
+]
