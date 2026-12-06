@@ -1,0 +1,21 @@
+# Parity config template for EnvFaultBench (--split parity, 35 stratified tasks = ~10%).
+# Confirm agent, model, split, and run count with Harbor maintainers before running.
+jobs_dir: jobs
+n_attempts: 1
+timeout_multiplier: 1.0
+n_concurrent_trials: 4
+quiet: false
+
+environment:
+  type: docker
+  # Cloud alternative (recommended for parity runs; needs DAYTONA_API_KEY):
+  # type: daytona
+  force_build: false
+  delete: true
+
+agents:
+  - name: claude-code
+    model_name: anthropic/claude-haiku-5-5
+
+datasets:
+  - path: datasets/envfault-bench-parity

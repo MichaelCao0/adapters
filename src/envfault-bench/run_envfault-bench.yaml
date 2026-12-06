@@ -1,0 +1,28 @@
+# Reference config for EnvFaultBench (all 348 certified instances).
+jobs_dir: jobs
+n_attempts: 1
+timeout_multiplier: 1.0
+n_concurrent_trials: 4
+quiet: false
+
+environment:
+  type: docker
+  # Cloud alternative (needs DAYTONA_API_KEY):
+  # type: daytona
+  force_build: false
+  delete: true
+
+agents:
+  # Default: oracle agent for verification
+  - name: oracle
+
+  # Uncomment to run with Harbor-compatible agents (Scenario 1 parity):
+  # - name: openhands
+  #   model_name: openai/gpt-5.4-mini
+  # - name: claude-code
+  #   model_name: anthropic/claude-sonnet-4-6
+  # - name: codex
+  #   model_name: openai/gpt-5.4-mini
+
+datasets:
+  - path: datasets/envfault-bench

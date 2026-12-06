@@ -1,0 +1,24 @@
+[
+  {
+    "adapter_name": "envfault-bench",
+    "agent": "TBD",
+    "model": "TBD",
+    "date": "2026-12-06",
+    "adapted_benchmark_size": 348,
+    "parity_benchmark_size": 35,
+    "number_of_runs": 3,
+    "notes": "WIP placeholder: parity plan to be confirmed on the PR before running experiments. Populate original, harbor, original_runs, harbor_runs, agent, model, date, and PR links after parity runs complete.",
+    "original_parity_repo": "https://github.com/pkuaiweb/envfault-bench",
+    "adapter_pr": null,
+    "dataset_pr": null,
+    "parity_pr": null,
+    "metrics": [
+      {
+        "benchmark_name": "EnvFaultBench",
+        "metric": "resolve_rate",
+        "original": "TBD",
+        "harbor": "TBD"
+      }
+    ]
+  }
+]

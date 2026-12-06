@@ -1,0 +1,42 @@
+# Refer to https://harborframework.com/docs/task-format for more details.
+
+schema_version = "1.0"
+
+[task]
+name = "{registry_task_name}"
+description = "EnvFaultBench ({ecosystem}) instance {instance_id}: diagnose and repair a broken software environment."
+authors = [
+    { name = "Siqi Zhong" },
+    { name = "Haiyang Shen" },
+    { name = "Mugeng Liu" },
+    { name = "Chongyang Pan" },
+    { name = "Yun Ma" },
+]
+keywords = ["environment-repair", "debugging", "troubleshooting", "{ecosystem}", "envfault-bench"]
+
+[metadata]
+difficulty = "{difficulty}"
+category = "debugging"
+tags = ["environment-repair", "troubleshooting", "{ecosystem}", "{fault_type}"]
+source_instance_id = "{instance_id}"
+ecosystem = "{ecosystem}"
+fault_type = "{fault_type}"
+fault_layer = "{fault_layer}"
+fix_strategy = "{fix_strategy}"
+upstream_difficulty = {upstream_difficulty}
+fix_verified = {fix_verified}
+
+[verifier]
+timeout_sec = {verifier_timeout_sec}
+network_mode = "public"
+
+[agent]
+timeout_sec = {agent_timeout_sec}
+network_mode = "public"
+
+[environment]
+build_timeout_sec = {build_timeout_sec}
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+network_mode = "public"

@@ -1,0 +1,42 @@
+[
+  {
+    "adapter_name": "envfault-bench",
+    "adapter_builders": [
+      "MichaelCao0 (139663530+MichaelCao0@users.noreply.github.com)"
+    ],
+    "original_benchmark": [
+      {
+        "split": "full",
+        "size": 348,
+        "harness": "agent",
+        "supported_agents": [
+          "openhands",
+          "claude-code",
+          "codex"
+        ],
+        "adaptable": true,
+        "notes": "EnvFaultBench (NeurIPS 2026 Datasets and Benchmarks Track): 348 certified Dockerized environment-fault troubleshooting tasks across Python (186), TypeScript/JS (100), and JVM (62). Deterministic execution verification with no LLM judge."
+      }
+    ],
+    "harbor_adapter": [
+      {
+        "split": "full",
+        "adapted_benchmark_size": 348,
+        "parity_benchmark_size": 35,
+        "parity_sampling_rate": 0.1006,
+        "registry_benchmark_size": 348,
+        "added_agents": [
+          "None"
+        ],
+        "parity_matching_agents": [
+          "None"
+        ],
+        "parity_unmatching_agents": [
+          "None"
+        ],
+        "parity_costs": null,
+        "notes": "WIP: Pending oracle Docker verification across all 348 instances (and maintainer confirmation on full vs. --split verified 179-task subset) and symmetric parity runs on --split parity (35 tasks)."
+      }
+    ]
+  }
+]
