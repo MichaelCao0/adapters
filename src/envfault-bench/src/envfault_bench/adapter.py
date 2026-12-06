@@ -220,13 +220,13 @@ def render_dockerfile(upstream_dockerfile: str, eco: EcosystemSpec) -> str:
         for ln in upstream_dockerfile.rstrip().splitlines()
         if not _VERIFY_CMD_LINE_RE.match(ln)
     ]
-    wrapper_body = (
-        "#!/bin/sh\n"
-        "[ -f /etc/profile.d/envfault_env.sh ] && . /etc/profile.d/envfault_env.sh\n"
-        "cd /app 2>/dev/null || true\n"
-        f"{eco.eval_exec_cmd}\n"
-    )
-    wrapper_quoted = shlex.quote(wrapper_body)
+    wrapper_lines = [
+        "#!/bin/sh",
+        "[ -f /etc/profile.d/envfault_env.sh ] && . /etc/profile.d/envfault_env.sh",
+        "cd /app 2>/dev/null || true",
+        *eco.eval_exec_cmd.splitlines(),
+    ]
+    wrapper_args = " ".join(shlex.quote(line) for line in wrapper_lines)
 
     suffix = [
         "",
@@ -235,7 +235,7 @@ def render_dockerfile(upstream_dockerfile: str, eco: EcosystemSpec) -> str:
         (
             f"RUN chmod +x /.eval/verify.{eco.verify_ext} "
             f"&& mkdir -p /app /usr/local/bin /etc/profile.d "
-            f"&& printf '%s' {wrapper_quoted} > /usr/local/bin/verify "
+            f"&& printf '%s\\n' {wrapper_args} > /usr/local/bin/verify "
             f"&& chmod +x /usr/local/bin/verify "
             f"&& rm -f /app/fix.sh /fix.sh /app/verify.py /verify.py /app/verify.pyc "
             f"/app/verify.js /verify.js /app/verify.sh /verify.sh"

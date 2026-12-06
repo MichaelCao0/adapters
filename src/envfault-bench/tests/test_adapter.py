@@ -167,9 +167,18 @@ def test_solve_script_persists_exports() -> None:
 
 
 def test_render_dockerfile_strips_verify_cmd() -> None:
-    df = render_dockerfile(
-        'FROM python:3.9-slim\nWORKDIR /app\nCMD ["python", "/app/verify.py"]\n',
-        ECOSYSTEMS["python"],
-    )
-    assert 'CMD ["python", "/app/verify.py"]' not in df
-    assert 'CMD ["/bin/sh"]' in df
+    for eco in ECOSYSTEMS.values():
+        df = render_dockerfile(
+            'FROM python:3.9-slim\nWORKDIR /app\nCMD ["python", "/app/verify.py"]\n',
+            eco,
+        )
+        assert 'CMD ["python", "/app/verify.py"]' not in df
+        assert 'CMD ["/bin/sh"]' in df
+        suffix = df.split("# --- Harbor EnvFaultBench runtime setup ---", 1)[1]
+        for line in suffix.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            assert stripped.split()[0] in {"COPY", "RUN", "CMD"}, (
+                f"Invalid Dockerfile instruction line: {line!r}"
+            )
