@@ -152,14 +152,22 @@ def test_verified_and_parity_splits(tmp_path: Path) -> None:
 
 
 def test_solve_script_persists_exports() -> None:
-    script = render_solve_script([
-        "export ANYIO_THREADS=100",
-        "pip install foo==1.0",
-        "cat > /app/a.js << 'EOF'\\nconsole.log(1);\\nEOF",
-        "docker run --memory=2g <image_name> <command>",
-    ])
+    script = render_solve_script(
+        [
+            "export ANYIO_THREADS=100",
+            "pip install foo==1.0",
+            "cat > /app/a.js << 'EOF'\\nconsole.log(1);\\nEOF",
+            "docker run --memory=2g <image_name> <command>",
+            "sed -i 's/1/2/' /tmp/test-project/build.gradle",
+        ],
+        workdir="/app",
+        verify_content="#!/bin/bash\ncd /app/micronaut-bug\ngradle compileJava\n",
+    )
     assert "export ANYIO_THREADS=100" in script
     assert "/etc/profile.d/envfault_env.sh" in script
+    assert "/app/node_modules/.bin" in script
+    assert "[ -d /app/micronaut-bug ] && cd /app/micronaut-bug" in script
+    assert "ln -sfn /app/test-project /tmp/test-project" in script
     assert "pip install foo==1.0" in script
     assert "console.log(1);\nEOF" in script
     res = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)

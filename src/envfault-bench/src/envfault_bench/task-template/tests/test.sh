@@ -18,7 +18,7 @@ if [ -f /etc/environment ]; then
     set +a
 fi
 
-cd /app 2>/dev/null || true
+cd {workdir} 2>/dev/null || true
 
 set +e
 {verify_exec_cmd}

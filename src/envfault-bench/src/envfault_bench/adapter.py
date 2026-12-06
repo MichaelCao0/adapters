@@ -209,6 +209,18 @@ def parity_subset(
     return sorted(selected, key=lambda x: str(x["instance_id"]))
 
 
+def _extract_workdir(upstream_dockerfile: str) -> str:
+    """Return the final WORKDIR declared in the upstream Dockerfile (default /app)."""
+    wds = re.findall(r"^\s*WORKDIR\s+(.+?)\s*$", upstream_dockerfile, re.MULTILINE)
+    return wds[-1].strip() if wds else "/app"
+
+
+def _detect_verify_subdir(verify_content: str) -> str | None:
+    """Detect an explicit `cd /app/<subdir>` target used by verify scripts."""
+    match = re.search(r"^\s*cd\s+(/(?:app|workspace)/\S+)", verify_content, re.MULTILINE)
+    return match.group(1).strip().rstrip(";") if match else None
+
+
 def render_dockerfile(upstream_dockerfile: str, eco: EcosystemSpec) -> str:
     """Append opaque /usr/local/bin/verify wrapper onto the upstream Dockerfile.
 
@@ -220,10 +232,11 @@ def render_dockerfile(upstream_dockerfile: str, eco: EcosystemSpec) -> str:
         for ln in upstream_dockerfile.rstrip().splitlines()
         if not _VERIFY_CMD_LINE_RE.match(ln)
     ]
+    workdir = _extract_workdir(upstream_dockerfile)
     wrapper_lines = [
         "#!/bin/sh",
         "[ -f /etc/profile.d/envfault_env.sh ] && . /etc/profile.d/envfault_env.sh",
-        "cd /app 2>/dev/null || true",
+        f"cd {shlex.quote(workdir)} 2>/dev/null || true",
         *eco.eval_exec_cmd.splitlines(),
     ]
     wrapper_args = " ".join(shlex.quote(line) for line in wrapper_lines)
@@ -268,25 +281,46 @@ def _normalize_fix_command(raw_cmd: str) -> str:
     return cmd
 
 
-def render_solve_script(fix_commands: list[str]) -> str:
+def render_solve_script(
+    fix_commands: list[str],
+    *,
+    workdir: str = "/app",
+    verify_content: str = "",
+) -> str:
     """Generate solution/solve.sh from upstream fault_pattern.fix_commands.
 
     Persists any ``export VAR=...`` lines into ``/etc/profile.d/envfault_env.sh``
-    and ``/root/.bashrc`` so environment-variable fixes survive into the verifier
-    process.
+    and ``/root/.bashrc``, includes local ``node_modules/.bin`` on PATH, preserves
+    the Dockerfile WORKDIR (or verify script project subdir), and bridges any
+    ``/tmp/<project>`` paths relocated to ``/app/<project>`` during image builds.
     """
+    normalized = [c for raw in fix_commands if (c := _normalize_fix_command(raw))]
+    joined = "\n".join(normalized)
+    verify_subdir = _detect_verify_subdir(verify_content)
+
     lines = [
         "#!/bin/bash",
         "set -euo pipefail",
         "",
         "mkdir -p /etc/profile.d",
-        "cd /app 2>/dev/null || true",
-        "",
+        'export PATH="/app/node_modules/.bin:./node_modules/.bin:$PATH"',
+        f"cd {shlex.quote(workdir)} 2>/dev/null || true",
     ]
-    for raw_cmd in fix_commands:
-        cmd = _normalize_fix_command(raw_cmd)
-        if not cmd:
-            continue
+    if verify_subdir and verify_subdir not in joined:
+        q_sub = shlex.quote(verify_subdir)
+        lines.append(f"[ -d {q_sub} ] && cd {q_sub}")
+
+    # Bridge /tmp/<name> paths when upstream relocated the project to /app/<name>.
+    tmp_refs = sorted(set(re.findall(r"/tmp/([A-Za-z0-9._-]+)", joined)))
+    for name in tmp_refs:
+        q_app = shlex.quote(f"/app/{name}")
+        q_tmp = shlex.quote(f"/tmp/{name}")
+        lines.append(
+            f"[ -d {q_app} ] && [ ! -e {q_tmp} ] && ln -sfn {q_app} {q_tmp} || true"
+        )
+
+    lines.append("")
+    for cmd in normalized:
         lines.append(cmd)
         if "\n" not in cmd and re.match(r"^export\s+[A-Za-z_][A-Za-z0-9_]*=", cmd):
             quoted = shlex.quote(cmd)
@@ -450,9 +484,15 @@ class EnvFaultBenchAdapter:
         )
 
         # 4. solution/solve.sh
+        workdir = _extract_workdir(upstream_dockerfile)
         fix_commands = list((item.get("fault_pattern") or {}).get("fix_commands") or [])
         solve_path = task_dir / "solution" / "solve.sh"
-        solve_path.write_text(render_solve_script(fix_commands), encoding="utf-8")
+        solve_path.write_text(
+            render_solve_script(
+                fix_commands, workdir=workdir, verify_content=verify_content
+            ),
+            encoding="utf-8",
+        )
         _chmod_executable(solve_path)
 
         # 5. tests/verify.<ext> + tests/test.sh (runs pristine mounted /tests/verify.<ext>)
@@ -469,6 +509,7 @@ class EnvFaultBenchAdapter:
         test_sh_path = tests_dir / "test.sh"
         test_sh_text = (
             test_sh_path.read_text(encoding="utf-8")
+            .replace("{workdir}", shlex.quote(workdir))
             .replace("{verify_exec_cmd}", eco.test_exec_cmd)
             .replace("{verify_file}", eco.verify_file)
         )
