@@ -106,8 +106,10 @@ print("SWEBench results ends here")
 sys.exit(0 if report_map[instance_id]["resolved"] else 1)
 __SWE_CC_PARSER_EOF__
 
+cd /tmp
+
 set +e
-uv run /tmp/parser.py | tee -a "$LOG_FILE"
+uv run --no-project /tmp/parser.py | tee -a "$LOG_FILE"
 parser_exit=$?
 set -e
 
@@ -128,7 +130,7 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Run SWE-CC deterministic compliance scoring and write reward.json.
 # ---------------------------------------------------------------------------
-uv run --python 3.12 /tests/grade.py \
+uv run --no-project --python 3.12 /tests/grade.py \
     --swe-cc-root "$SWE_CC_ROOT" \
     --config /tests/config.json \
     --collect /logs/verifier/collect.txt \

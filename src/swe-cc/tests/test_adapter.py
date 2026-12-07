@@ -187,6 +187,9 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
 
     # Validate bash syntax of generated solve.sh and test.sh.
     for task_dir in paths_con:
+        test_sh_text = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
+        assert "uv run --no-project /tmp/parser.py" in test_sh_text
+        assert "uv run --no-project --python 3.12 /tests/grade.py" in test_sh_text
         for script in (task_dir / "solution" / "solve.sh", task_dir / "tests" / "test.sh"):
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             assert res.returncode == 0, f"bash -n failed for {script}: {res.stderr}"
