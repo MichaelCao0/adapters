@@ -2,6 +2,7 @@
 set -euo pipefail
 
 mkdir -p /logs/verifier /artifacts
+rm -f /logs/verifier/reward.json /logs/verifier/collect.txt /logs/verifier/eval_report.json
 export PATH="/root/.local/bin:$PATH"
 
 cleanup() {

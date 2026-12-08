@@ -249,7 +249,6 @@ class SweCCAdapter:
         instruction = render_literal(
             instr_tpl,
             repo=rec.repo,
-            instance_id=rec.instance_id,
             base_commit=rec.base_commit,
             problem_statement=dedent(rec.problem_statement).strip(),
             task_additions=task_additions,

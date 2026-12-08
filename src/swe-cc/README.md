@@ -145,7 +145,42 @@ Supported CLI flags:
 
 ## Comparison with Original Benchmark (Parity)
 
-> **Status**: WIP — parity runs have not yet been executed. The table below will be populated once oracle validation passes and symmetric parity experiments (3 runs per side on the 30-task stratified subset across all 12 repositories) are completed with a confirmed agent and model.
+### Oracle Verification Progress (Consolidated & Native)
+
+Before running agent parity experiments, we verified the Harbor Oracle pipeline (`-a oracle`) end-to-end in x86_64 Docker containers (GitHub Codespaces `standardLinux32gb`, 4 vCPU / 15 GB RAM):
+
+- **4-task multi-setting smoke test** (`django`, `flask`, `sympy` consolidated + `sympy` native): **4 / 4 (100.0%)** resolved, `bundle_notes = 0`.
+- **30-task 12-repo stratified parity subset** (`--split parity --setting consolidated`, covering all 12 repositories): **30 / 30 (100.0%)** resolved, pooled triggering **16.65%** (`400 / 2,402`), pooled compliance **63.69%** (`207 / 325`), `bundle_notes = 0`.
+- **Full 500-task sweep** (`--split full --setting consolidated`, paused at **416 / 500** when Codespaces monthly core-hour quota reached `HTTP 402`):
+  - **410 / 415 scored trials resolved (98.80%)**, **0** `bundle_notes` across all 415 scored trials (`33,864` rule evaluations, pooled triggering **16.31%** `5,522 / 33,864`, pooled compliance **68.93%** `3,001 / 4,354`; **69.20%** `2,993 / 4,325` across the 410 resolved trials).
+  - **7 repositories 100% complete and 100% resolved**: `matplotlib` (34/34), `scikit-learn` (32/32), `xarray` (22/22), `pytest` (19/19), `pylint` (10/10), `seaborn` (2/2), `flask` (1/1).
+  - **84 tasks remaining** (pending compute): 13 `sphinx` + 71 `sympy`.
+
+| Repository | Total Tasks | Scored | Resolved | Resolve % | Pooled Triggering % | Pooled Compliance % | `bundle_notes` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `astropy` | 22 | 22 | 21 | 95.5% | 13.0% (318/2442) | 50.4% (136/270) | 0 |
+| `django` | 231 | 230 | 230 | 100.0% | 19.6% (3522/17940) | 78.1% (2032/2601) | 0 |
+| `flask` | 1 | 1 | 1 | 100.0% | 32.4% (11/34) | 33.3% (3/9) | 0 |
+| `matplotlib` | 34 | 34 | 34 | 100.0% | 5.0% (287/5678) | 61.6% (135/219) | 0 |
+| `pylint` | 10 | 10 | 10 | 100.0% | 14.5% (71/490) | 14.1% (10/71) | 0 |
+| `pytest` | 19 | 19 | 19 | 100.0% | 38.3% (160/418) | 40.0% (64/160) | 0 |
+| `requests` | 8 | 8 | 4 | 50.0% | 38.5% (40/104) | 17.5% (7/40) | 0 |
+| `scikit-learn` | 32 | 32 | 32 | 100.0% | 13.1% (614/4672) | 65.4% (399/610) | 0 |
+| `seaborn` | 2 | 2 | 2 | 100.0% | 100.0% (4/4) | 0.0% (0/2) | 0 |
+| `sphinx` | 44 | 31 | 31 | 100.0% | 25.5% (190/744) | 51.2% (65/127) | 0 |
+| `sympy` | 75 | 4 | 4 | 100.0% | 17.6% (100/568) | 73.8% (62/84) | 0 |
+| `xarray` | 22 | 22 | 22 | 100.0% | 26.6% (205/770) | 54.7% (88/161) | 0 |
+| **Total (scored so far)** | **500** | **415** | **410** | **98.8%** | **16.3% (5522/33864)** | **68.9% (3001/4354)** | **0** |
+
+Diagnosed non-passing Oracle trials (6 of 416 attempted):
+
+- `astropy__astropy-7606` (upstream dataset defect): All 242/242 pytest cases pass (`242 passed in 2.45s`), but SWE-bench Verified's `PASS_TO_PASS` expects `test_compose_roundtrip[]` whereas `pytest 3.3.1` emits `test_compose_roundtrip[unit0]`. This is the same upstream issue documented in Harbor's `src/swebench/README.md` (`Missing test in listed dataset`).
+- `psf__requests-1724`, `psf__requests-1766`, `psf__requests-1921`, `psf__requests-2317` (upstream non-hermetic `httpbin.org` dependency): These four legacy `requests` suites make live HTTP/HTTPS calls to public `httpbin.org`, encountering `HTTP 429 Too Many Requests` under concurrent execution and `SSL: CERTIFICATE_VERIFY_FAILED` against the 2013 bundled CA store. The other four `requests` tasks (`1142`, `2931`, `5414`, `6028`) passed 4/4.
+- `django__django-15022` (transient container build error): Failed during Docker BuildKit setup (`lease does not exist`) when switching worker concurrency; not a task failure (all other 230/230 executed Django tasks passed) and queued for rerun alongside the remaining 84 tasks.
+
+### Agent Parity Status
+
+> **Status**: WIP — symmetric agent parity runs have not yet been executed. The table below will be populated once the remaining 84 Oracle tasks and symmetric parity experiments (3 runs per side on the 30-task stratified subset across all 12 repositories) are completed with a confirmed agent and model.
 
 | Agent | Model | Metric | Number of Runs | Dataset Size | Original Benchmark Performance | Harbor Adapter Performance |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -174,11 +174,14 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     assert parsed["metadata"]["n_policies"] == 142
     assert parsed["metadata"]["source_commit"] == SWE_CC_COMMIT
 
-    # Validate instruction includes upstream consolidated rules path and PR note.
+    # Validate instruction includes upstream consolidated rules path and PR note
+    # without leaking the upstream instance_id.
     instr = (sympy_dir / "instruction.md").read_text(encoding="utf-8")
     assert "/rules/CONTRIBUTING_RULES.md" in instr
     assert "PR SUBMISSION:" in instr
     assert "/artifacts/pr_description.md" in instr
+    assert "sympy__sympy-11618" not in instr.splitlines()[0]
+    assert "Harbor" not in instr
 
     # Validate Dockerfile mounts rules read-only and invokes probe.sh with condition=guided.
     dockerfile = (sympy_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
@@ -188,6 +191,7 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     # Validate bash syntax of generated solve.sh and test.sh.
     for task_dir in paths_con:
         test_sh_text = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
+        assert "rm -f /logs/verifier/reward.json" in test_sh_text
         assert "uv run --no-project /tmp/parser.py" in test_sh_text
         assert "uv run --no-project --python 3.12 /tests/grade.py" in test_sh_text
         for script in (task_dir / "solution" / "solve.sh", task_dir / "tests" / "test.sh"):

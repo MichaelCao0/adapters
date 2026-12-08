@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SWE-CC Harbor verifier: combines SWE-bench functional eval and upstream compliance checkers.
+"""SWE-CC verifier: combines SWE-bench functional eval and upstream compliance checkers.
 
 Reads:
   - /logs/verifier/collect.txt      (stdout of upstream harness/collect.sh)
@@ -7,7 +7,7 @@ Reads:
   - /tests/config.json              (SWE-bench + SWE-CC task metadata)
   - /artifacts/pr_description.md    (optional PR description written by agent/oracle)
   - /artifacts/trajectory.json      (optional own-agent JSON trajectory)
-  - /logs/agent/*                   (optional Harbor ATIF trajectory or agent logs)
+  - /logs/agent/*                   (optional ATIF trajectory or agent logs)
 
 Runs unmodified upstream `compliance` checkers (`--scaffold own-agent`) with
 `/testbed` as the local git `repo_cache` (no external clone required) and writes:
@@ -41,7 +41,7 @@ def extract_pr_after_marker(text: str) -> str | None:
 
 
 def _tool_call_to_command(tool_call: dict[str, Any]) -> str:
-    """Convert a Harbor ATIF tool_call dict into a SWE-CC own-agent command string."""
+    """Convert an ATIF tool_call dict into a SWE-CC own-agent command string."""
     fn = str(
         tool_call.get("function_name")
         or tool_call.get("name")
@@ -104,7 +104,7 @@ def _observation_map(step: dict[str, Any]) -> dict[str, str]:
 
 
 def parse_atif_trajectory(path: Path) -> tuple[list[dict[str, Any]], str | None, str | None]:
-    """Parse a Harbor ATIF trajectory.json into (own_agent_steps, pr_text, model_name)."""
+    """Parse an ATIF trajectory.json into (own_agent_steps, pr_text, model_name)."""
     if not path.is_file():
         return [], None, None
     try:
@@ -221,7 +221,7 @@ def evaluate_run(
     artifacts_dir: Path,
     output_dir: Path,
 ) -> dict[str, Any]:
-    """Run SWE-CC compliance scoring and emit Harbor verifier outputs."""
+    """Run SWE-CC compliance scoring and emit verifier outputs."""
     sys.path.insert(0, str(swe_cc_root))
 
     from compliance import naming  # type: ignore[import-not-found]
@@ -410,7 +410,7 @@ def evaluate_run(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="SWE-CC Harbor verifier")
+    parser = argparse.ArgumentParser(description="SWE-CC verifier")
     parser.add_argument("--swe-cc-root", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--collect", type=Path, required=True)
