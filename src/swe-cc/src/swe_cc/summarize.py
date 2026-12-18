@@ -15,9 +15,10 @@ from typing import Any
 
 
 def summarize_job(job_dir: Path) -> dict[str, Any]:
-    """Aggregate all `swe_cc_summary.json` files under a Harbor job directory."""
+    """Aggregate all valid `swe_cc_summary.json` files under a Harbor job directory."""
     summaries = sorted(job_dir.rglob("swe_cc_summary.json"))
-    if not summaries:
+    error_files = sorted(job_dir.rglob("verifier_error.json"))
+    if not summaries and not error_files:
         raise FileNotFoundError(f"No swe_cc_summary.json files found under {job_dir}")
 
     n_runs = 0
@@ -27,9 +28,13 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
     tot_pass = 0
     tot_fail = 0
     tot_withheld = 0
+    n_invalid_summaries = 0
 
     for path in summaries:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("eval_report_valid") is False:
+            n_invalid_summaries += 1
+            continue
         n_runs += 1
         if data.get("resolved"):
             n_resolved += 1
@@ -43,6 +48,7 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
     return {
         "runs": n_runs,
         "resolved_runs": n_resolved,
+        "verifier_errors": len(error_files) + n_invalid_summaries,
         "resolve_rate_pct": round(100.0 * n_resolved / n_runs, 2) if n_runs else 0.0,
         "triggering_rate_pct": (
             round(100.0 * tot_triggered / tot_rules, 2) if tot_rules else 0.0
@@ -72,6 +78,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
+        err_suffix = (
+            f" | Verifier Errors: {result['verifier_errors']}"
+            if result["verifier_errors"]
+            else ""
+        )
         print(
             f"Runs: {result['runs']} | "
             f"Resolve: {result['resolve_rate_pct']:.1f}% "
@@ -79,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             f"Triggering: {result['triggering_rate_pct']:.1f}% "
             f"({result['n_triggered']}/{result['n_rules']}) | "
             f"Compliance: {result['compliance_rate_pct']:.1f}% "
-            f"({result['n_pass']}/{result['n_applicable']})"
+            f"({result['n_pass']}/{result['n_applicable']}){err_suffix}"
         )
     return 0
 

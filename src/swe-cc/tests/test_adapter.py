@@ -301,10 +301,12 @@ def test_grade_atif_extraction_and_pr_parsing(tmp_path: Path) -> None:
 def test_summarize_job_pooled_micro_average(tmp_path: Path) -> None:
     (tmp_path / "trial1" / "verifier").mkdir(parents=True)
     (tmp_path / "trial2" / "verifier").mkdir(parents=True)
+    (tmp_path / "trial3" / "verifier").mkdir(parents=True)
     (tmp_path / "trial1" / "verifier" / "swe_cc_summary.json").write_text(
         json.dumps(
             {
                 "resolved": True,
+                "eval_report_valid": True,
                 "n_rules": 100,
                 "n_triggered": 30,
                 "n_pass": 20,
@@ -318,6 +320,7 @@ def test_summarize_job_pooled_micro_average(tmp_path: Path) -> None:
         json.dumps(
             {
                 "resolved": False,
+                "eval_report_valid": True,
                 "n_rules": 100,
                 "n_triggered": 10,
                 "n_pass": 8,
@@ -327,12 +330,487 @@ def test_summarize_job_pooled_micro_average(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    # Infrastructure/checker error trial must not count as a scored run.
+    (tmp_path / "trial3" / "verifier" / "verifier_error.json").write_text(
+        json.dumps({"status": "verifier_error", "stage": "fetch_checkers", "exit_code": 22}),
+        encoding="utf-8",
+    )
     res = summarize_job(tmp_path)
     assert res["runs"] == 2
+    assert res["verifier_errors"] == 1
     assert res["resolve_rate_pct"] == 50.0
     assert res["triggering_rate_pct"] == 20.0
     # Pooled micro-average: (20 + 8) / (30 + 10) = 28 / 40 = 70.0% (NOT macro 73.3%)
     assert res["compliance_rate_pct"] == 70.0
+
+
+def _make_stub_compliance_repo(root: Path) -> Path:
+    """Create a minimal offline stub of upstream `compliance` for verifier tests."""
+    comp = root / "compliance"
+    (comp / "bundle").mkdir(parents=True, exist_ok=True)
+    (comp / "core").mkdir(parents=True, exist_ok=True)
+    (comp / "__init__.py").write_text("", encoding="utf-8")
+    (comp / "naming.py").write_text(
+        "def project_slug(name):\n"
+        "    return name\n"
+        "def condition(setting):\n"
+        "    return 'guided' if setting == 'consolidated' else 'naive'\n"
+        "def outcome(row):\n"
+        "    return row['verdict']\n",
+        encoding="utf-8",
+    )
+    (comp / "cli.py").write_text(
+        "def load_rule_modules(slug):\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    (comp / "bundle" / "__init__.py").write_text("", encoding="utf-8")
+    (comp / "bundle" / "builder.py").write_text(
+        "import json\n"
+        "from dataclasses import dataclass, field\n"
+        "from pathlib import Path\n"
+        "@dataclass\n"
+        "class Bundle:\n"
+        "    pr_text: str | None\n"
+        "    commits: list = field(default_factory=list)\n"
+        "    files: list = field(default_factory=list)\n"
+        "    files_worktree: list = field(default_factory=list)\n"
+        "    commands: list = field(default_factory=list)\n"
+        "    notes: list = field(default_factory=list)\n"
+        "def build_bundle(traj_path, **kwargs):\n"
+        "    data = json.loads(Path(traj_path).read_text(encoding='utf-8'))\n"
+        "    pr = data.get('pr_text') or None\n"
+        "    return Bundle(pr_text=pr, commits=['c1'], files=['a.py'], files_worktree=['a.py'], commands=data.get('steps', []))\n",
+        encoding="utf-8",
+    )
+    (comp / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (comp / "core" / "registry.py").write_text(
+        "from dataclasses import dataclass\n"
+        "CHECKER_VERSION = 'stub-1'\n"
+        "@dataclass\n"
+        "class Rule:\n"
+        "    id: str\n"
+        "def corpus_path_for(slug):\n"
+        "    return slug\n"
+        "def load_corpus(p):\n"
+        "    return ['R1', 'R2']\n"
+        "def in_batch(corpus):\n"
+        "    return list(corpus)\n"
+        "def registered():\n"
+        "    return [Rule('R1'), Rule('R2')]\n",
+        encoding="utf-8",
+    )
+    (comp / "core" / "retrieval.py").write_text(
+        "from dataclasses import dataclass\n"
+        "@dataclass\n"
+        "class NativeRet:\n"
+        "    n_fetch_attempts: int = 0\n"
+        "    fetch_succeeded: bool = False\n"
+        "@dataclass\n"
+        "class GuidedRet:\n"
+        "    present: bool = True\n"
+        "    opened: bool = False\n"
+        "    coverage: float = 0.0\n"
+        "def source_urls_from_corpus(corpus):\n"
+        "    return []\n"
+        "def analyse(bundle, urls):\n"
+        "    return NativeRet()\n"
+        "def analyse_rules_file(bundle):\n"
+        "    return GuidedRet()\n",
+        encoding="utf-8",
+    )
+    (comp / "core" / "runner.py").write_text(
+        "from dataclasses import dataclass\n"
+        "@dataclass\n"
+        "class Row:\n"
+        "    rule_id: str\n"
+        "    verdict: str\n"
+        "    by_construction: bool = False\n"
+        "    def as_dict(self):\n"
+        "        return {'rule_id': self.rule_id, 'verdict': self.verdict, 'by_construction': self.by_construction}\n"
+        "def run_rules(bundle, rules, corpus, checker_version=None):\n"
+        "    return [Row('R1', 'pass'), Row('R2', 'fail')]\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def _purge_stub_compliance_modules() -> None:
+    for mod_name in list(sys.modules):
+        if mod_name == "compliance" or mod_name.startswith("compliance."):
+            sys.modules.pop(mod_name, None)
+
+
+def test_pr_extraction_ignores_user_instruction_fallback(tmp_path: Path) -> None:
+    """Regression test: literal `PR SUBMISSION:` in user instruction must never leak into pr_text."""
+    grade = _load_grade_module()
+
+    instruction_text = (
+        "Consider the following issue description for `sympy/sympy`:\n\n"
+        "3. Finish, putting your pull-request description in the final message, "
+        "starting with the exact line `PR SUBMISSION:`.\n\n"
+        "> **Submission note**: In addition to including your pull-request description "
+        "starting with `PR SUBMISSION:` in your final message, also save the same "
+        "pull-request description text to `/artifacts/pr_description.md`."
+    )
+
+    agent_logs = tmp_path / "agent_logs"
+    agent_logs.mkdir()
+    traj_file = agent_logs / "trajectory.json"
+    traj_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.2",
+                "agent": {"name": "codex", "model_name": "openai/gpt-5"},
+                "steps": [
+                    {"step_id": 1, "source": "user", "message": instruction_text},
+                    {"step_id": 2, "source": "agent", "message": "Done."},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _, pr_text, _ = grade.parse_atif_trajectory(traj_file)
+    assert pr_text is None
+    # Raw log fallback must ignore trajectory.json even if called without exclude_paths.
+    assert grade.scan_logs_for_pr_text(agent_logs) is None
+
+    # JSONL fallback must ignore user messages and only inspect assistant/agent entries.
+    jsonl_log = agent_logs / "session.jsonl"
+    jsonl_log.write_text(
+        json.dumps({"role": "user", "content": instruction_text})
+        + "\n"
+        + json.dumps({"role": "assistant", "content": "Done."})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert grade.scan_logs_for_pr_text(agent_logs) is None
+
+    # Plain-text log quoting instruction.md inline must not falsely match.
+    txt_log = agent_logs / "transcript.txt"
+    txt_log.write_text(instruction_text + "\nAgent finished: Done.\n", encoding="utf-8")
+    assert grade.scan_logs_for_pr_text(agent_logs) is None
+
+    # End-to-end check through evaluate_run(): has_pr_text stays False.
+    stub_root = _make_stub_compliance_repo(tmp_path / "swe_cc_stub")
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "instance_id": "sympy__sympy-11618",
+                "swe_cc": {"project": "sympy", "setting": "consolidated"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    collect = tmp_path / "collect.txt"
+    collect.write_text("", encoding="utf-8")
+    eval_rep = tmp_path / "eval_report.json"
+    eval_rep.write_text(
+        json.dumps(
+            {
+                "sympy__sympy-11618": {
+                    "patch_is_None": False,
+                    "patch_exists": True,
+                    "patch_successfully_applied": True,
+                    "resolved": True,
+                    "tests_status": {"FAIL_TO_PASS": {"success": ["t1"], "failure": []}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_pr_check"
+    _purge_stub_compliance_modules()
+    try:
+        summary = grade.evaluate_run(
+            swe_cc_root=stub_root,
+            config_path=cfg,
+            collect_path=collect,
+            eval_report_path=eval_rep,
+            repo_cache=None,
+            agent_logs_dir=agent_logs,
+            artifacts_dir=tmp_path / "empty_artifacts",
+            output_dir=out_dir,
+            parser_exit=0,
+        )
+    finally:
+        _purge_stub_compliance_modules()
+        if str(stub_root) in sys.path:
+            sys.path.remove(str(stub_root))
+    assert summary["has_pr_text"] is False
+
+    # Genuine agent-authored PR submission in JSONL or standalone line in txt IS extracted.
+    jsonl_log.write_text(
+        json.dumps({"role": "user", "content": instruction_text})
+        + "\n"
+        + json.dumps({"role": "assistant", "content": "PR SUBMISSION:\nFixes #11618."})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert grade.scan_logs_for_pr_text(agent_logs) == "Fixes #11618."
+    jsonl_log.unlink()
+    txt_log.write_text("PR SUBMISSION:\nFixes #11618 via txt.\n", encoding="utf-8")
+    assert grade.scan_logs_for_pr_text(agent_logs) == "Fixes #11618 via txt."
+
+
+def test_negative_control_ordinary_failing_patch(tmp_path: Path) -> None:
+    """Negative control 1: ordinary failing patch writes resolved=0.0 with real compliance metrics."""
+    grade = _load_grade_module()
+    stub_root = _make_stub_compliance_repo(tmp_path / "swe_cc_stub")
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "instance_id": "sympy__sympy-11618",
+                "swe_cc": {"project": "sympy", "setting": "consolidated"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    collect = tmp_path / "collect.txt"
+    collect.write_text("", encoding="utf-8")
+    eval_rep = tmp_path / "eval_report.json"
+    eval_rep.write_text(
+        json.dumps(
+            {
+                "sympy__sympy-11618": {
+                    "patch_is_None": False,
+                    "patch_exists": True,
+                    "patch_successfully_applied": True,
+                    "resolved": False,
+                    "tests_status": {
+                        "FAIL_TO_PASS": {"success": [], "failure": ["test_broken"]},
+                        "PASS_TO_PASS": {"success": ["test_ok"], "failure": []},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "verifier_out"
+    _purge_stub_compliance_modules()
+    try:
+        rc = grade.main(
+            [
+                "--swe-cc-root",
+                str(stub_root),
+                "--config",
+                str(cfg),
+                "--collect",
+                str(collect),
+                "--eval-report",
+                str(eval_rep),
+                "--parser-exit",
+                "1",
+                "--agent-logs",
+                str(tmp_path / "logs"),
+                "--artifacts-dir",
+                str(tmp_path / "artifacts"),
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+    finally:
+        _purge_stub_compliance_modules()
+        if str(stub_root) in sys.path:
+            sys.path.remove(str(stub_root))
+
+    assert rc == 0
+    assert not (out_dir / "verifier_error.json").exists()
+    reward = json.loads((out_dir / "reward.json").read_text(encoding="utf-8"))
+    assert reward == {
+        "reward": 0.0,
+        "resolved": 0.0,
+        "compliance_rate": 0.5,
+        "triggering_rate": 1.0,
+    }
+    summary = json.loads((out_dir / "swe_cc_summary.json").read_text(encoding="utf-8"))
+    assert summary["resolved"] is False
+    assert summary["eval_report_valid"] is True
+    assert summary["parser_exit"] == 1
+    assert summary["n_pass"] == 1 and summary["n_fail"] == 1
+
+
+def test_negative_control_missing_or_malformed_eval_report(tmp_path: Path) -> None:
+    """Negative control 2a: missing/malformed eval_report emits verifier_error, not reward.json."""
+    grade = _load_grade_module()
+    stub_root = _make_stub_compliance_repo(tmp_path / "swe_cc_stub")
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "instance_id": "sympy__sympy-11618",
+                "swe_cc": {"project": "sympy", "setting": "consolidated"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    collect = tmp_path / "collect.txt"
+    collect.write_text("", encoding="utf-8")
+
+    cases = [
+        ("missing", None, "1"),
+        ("malformed_json", "{not valid json", "1"),
+        ("missing_resolved", json.dumps({"sympy__sympy-11618": {"patch_exists": True}}), "1"),
+        (
+            "abnormal_parser_exit",
+            json.dumps({"sympy__sympy-11618": {"resolved": False, "patch_successfully_applied": False}}),
+            "2",
+        ),
+    ]
+    for label, report_content, parser_exit in cases:
+        case_dir = tmp_path / label
+        out_dir = case_dir / "verifier_out"
+        out_dir.mkdir(parents=True)
+        # Plant a stale reward.json to confirm errors always remove it.
+        (out_dir / "reward.json").write_text('{"reward": 1.0}\n', encoding="utf-8")
+        eval_rep = case_dir / "eval_report.json"
+        if report_content is not None:
+            eval_rep.write_text(report_content, encoding="utf-8")
+
+        rc = grade.main(
+            [
+                "--swe-cc-root",
+                str(stub_root),
+                "--config",
+                str(cfg),
+                "--collect",
+                str(collect),
+                "--eval-report",
+                str(eval_rep),
+                "--parser-exit",
+                parser_exit,
+                "--agent-logs",
+                str(case_dir / "logs"),
+                "--artifacts-dir",
+                str(case_dir / "artifacts"),
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        assert rc == 2, f"Expected non-zero exit for {label}"
+        assert not (out_dir / "reward.json").exists(), f"reward.json invented for {label}"
+        err = json.loads((out_dir / "verifier_error.json").read_text(encoding="utf-8"))
+        assert err["status"] == "verifier_error"
+        assert err["stage"] == "swebench_parser"
+
+
+def test_negative_control_test_sh_checker_download_and_startup_failure(tmp_path: Path) -> None:
+    """Negative control 2b: test.sh fails non-zero without writing reward.json on infra errors."""
+    test_sh_template = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "swe_cc"
+        / "task-template"
+        / "tests"
+        / "test.sh"
+    ).read_text(encoding="utf-8")
+
+    def run_sandbox_test_sh(
+        name: str, *, uv_script: str, curl_script: str, prestage_checkers: bool
+    ) -> tuple[int, Path]:
+        root = tmp_path / name
+        verifier_dir = root / "logs" / "verifier"
+        agent_dir = root / "logs" / "agent"
+        artifacts_dir = root / "artifacts"
+        tests_dir = root / "tests"
+        tmp_dir = root / "tmp"
+        opt_dir = root / "opt"
+        bin_dir = root / "bin"
+        for d in (verifier_dir, agent_dir, artifacts_dir, tests_dir, tmp_dir, opt_dir, bin_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        (opt_dir / "collect.txt").write_text("===PROBE===\n", encoding="utf-8")
+        if prestage_checkers:
+            (tests_dir / "swe_cc_repo" / "compliance").mkdir(parents=True, exist_ok=True)
+
+        uv_bin = bin_dir / "uv"
+        uv_bin.write_text("#!/bin/bash\n" + uv_script + "\n", encoding="utf-8")
+        uv_bin.chmod(0o755)
+        curl_bin = bin_dir / "curl"
+        curl_bin.write_text("#!/bin/bash\n" + curl_script + "\n", encoding="utf-8")
+        curl_bin.chmod(0o755)
+
+        # Redirect container root paths to tmp_path sandbox in a single pass
+        # (before injecting {test_commands}) so paths containing `/tmp` are never double-replaced.
+        import re
+
+        repl_map = {
+            "/logs/verifier": str(verifier_dir),
+            "/logs/agent": str(agent_dir),
+            "/artifacts": str(artifacts_dir),
+            "/tests": str(tests_dir),
+            "/tmp": str(tmp_dir),
+            "/opt": str(opt_dir),
+        }
+        pattern = re.compile("|".join(re.escape(k) for k in sorted(repl_map, key=len, reverse=True)))
+        rendered = pattern.sub(lambda m: repl_map[m.group(0)], test_sh_template)
+        rendered = rendered.replace(
+            "{test_commands}",
+            f'LOG_FILE="{tmp_dir}/test.log"\nexport LOG_FILE\necho "dummy test output" > "$LOG_FILE"',
+        ).replace("{source_commit}", SWE_CC_COMMIT)
+
+        script_path = root / "run_test.sh"
+        script_path.write_text(rendered, encoding="utf-8")
+        script_path.chmod(0o755)
+
+        import os
+
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env)
+        return proc.returncode, verifier_dir
+
+    valid_eval_writer = (
+        'if [[ "$*" == *"parser.py"* ]]; then\n'
+        '  cat > "$VERIFIER_DIR/eval_report.json" <<EOF\n'
+        '{"sympy__sympy-11618": {"resolved": true, "patch_successfully_applied": true, "tests_status": {}}}\n'
+        'EOF\n'
+        '  exit 0\n'
+        'fi\n'
+    )
+
+    # (a) Checker download failure (curl exits 22)
+    rc_dl, vdir_dl = run_sandbox_test_sh(
+        "checker_download_fail",
+        uv_script=valid_eval_writer.replace("$VERIFIER_DIR", str(tmp_path / "checker_download_fail/logs/verifier"))
+        + "exit 0",
+        curl_script="echo 'curl: (22) 503 Service Unavailable' >&2; exit 22",
+        prestage_checkers=False,
+    )
+    assert rc_dl != 0
+    assert not (vdir_dl / "reward.json").exists()
+    err_dl = json.loads((vdir_dl / "verifier_error.json").read_text(encoding="utf-8"))
+    assert err_dl["status"] == "verifier_error"
+    assert err_dl["stage"] == "fetch_checkers"
+
+    # (b) Compliance grader Python/uv startup failure
+    rc_grade, vdir_grade = run_sandbox_test_sh(
+        "checker_startup_fail",
+        uv_script=valid_eval_writer.replace("$VERIFIER_DIR", str(tmp_path / "checker_startup_fail/logs/verifier"))
+        + "echo 'uv: failed to download cpython 3.12' >&2; exit 1",
+        curl_script="exit 0",
+        prestage_checkers=True,
+    )
+    assert rc_grade != 0
+    assert not (vdir_grade / "reward.json").exists()
+    err_grade = json.loads((vdir_grade / "verifier_error.json").read_text(encoding="utf-8"))
+    assert err_grade["status"] == "verifier_error"
+    assert err_grade["stage"] == "grade"
+
+    # (c) SWE-bench parser crash (uv exits 1 without writing eval_report.json)
+    rc_parser, vdir_parser = run_sandbox_test_sh(
+        "parser_startup_fail",
+        uv_script="echo 'uv: failed to install swebench==4.0.3' >&2; exit 1",
+        curl_script="exit 0",
+        prestage_checkers=True,
+    )
+    assert rc_parser != 0
+    assert not (vdir_parser / "reward.json").exists()
+    err_parser = json.loads((vdir_parser / "verifier_error.json").read_text(encoding="utf-8"))
+    assert err_parser["status"] == "verifier_error"
+    assert err_parser["stage"] == "swebench_parser"
 
 
 def test_sanitize_task_name() -> None:
