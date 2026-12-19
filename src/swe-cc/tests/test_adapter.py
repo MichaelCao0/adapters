@@ -163,6 +163,7 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     assert (sympy_dir / "environment" / "CONTRIBUTING_RULES.md").is_file()
     assert (sympy_dir / "environment" / "probe.sh").is_file()
     assert (sympy_dir / "environment" / "collect.sh").is_file()
+    assert (sympy_dir / "tests" / "collect.sh").is_file()
     assert (sympy_dir / "tests" / "grade.py").is_file()
 
     # Validate task.toml parses cleanly and obeys Harbor Contract v1 fields.
@@ -174,12 +175,12 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     assert parsed["metadata"]["n_policies"] == 142
     assert parsed["metadata"]["source_commit"] == SWE_CC_COMMIT
 
-    # Validate instruction includes upstream consolidated rules path and PR note
-    # without leaking the upstream instance_id.
+    # Validate instruction includes upstream consolidated rules path verbatim
+    # without adding Harbor-only /artifacts notes or leaking upstream instance_id.
     instr = (sympy_dir / "instruction.md").read_text(encoding="utf-8")
     assert "/rules/CONTRIBUTING_RULES.md" in instr
     assert "PR SUBMISSION:" in instr
-    assert "/artifacts/pr_description.md" in instr
+    assert "/artifacts/pr_description.md" not in instr
     assert "sympy__sympy-11618" not in instr.splitlines()[0]
     assert "Harbor" not in instr
 
@@ -192,8 +193,13 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     for task_dir in paths_con:
         test_sh_text = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
         assert "rm -f /logs/verifier/reward.json" in test_sh_text
-        assert "uv run --no-project /tmp/parser.py" in test_sh_text
+        assert "bash /tests/collect.sh" in test_sh_text
+        assert 'mktemp -d /tmp/swe-cc-verifier.XXXXXX' in test_sh_text
+        assert 'uv run --no-project "$PARSER_PY"' in test_sh_text
         assert "uv run --no-project --python 3.12 /tests/grade.py" in test_sh_text
+        solve_sh_text = (task_dir / "solution" / "solve.sh").read_text(encoding="utf-8")
+        assert "PR SUBMISSION:" in solve_sh_text
+        assert "/artifacts/pr_description.md" not in solve_sh_text
         for script in (task_dir / "solution" / "solve.sh", task_dir / "tests" / "test.sh"):
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             assert res.returncode == 0, f"bash -n failed for {script}: {res.stderr}"
@@ -721,7 +727,14 @@ def test_negative_control_test_sh_checker_download_and_startup_failure(tmp_path:
         bin_dir = root / "bin"
         for d in (verifier_dir, agent_dir, artifacts_dir, tests_dir, tmp_dir, opt_dir, bin_dir):
             d.mkdir(parents=True, exist_ok=True)
-        (opt_dir / "collect.txt").write_text("===PROBE===\n", encoding="utf-8")
+        (opt_dir / "collect.txt").write_text("===PLANTED_OPT===\n", encoding="utf-8")
+        collect_sh = tests_dir / "collect.sh"
+        collect_sh.write_text("#!/usr/bin/env bash\necho '===PROBE==='\n", encoding="utf-8")
+        collect_sh.chmod(0o755)
+        (tests_dir / "config.json").write_text(
+            json.dumps({"instance_id": "sympy__sympy-11618", "base_commit": "0123456789abcdef"}),
+            encoding="utf-8",
+        )
         if prestage_checkers:
             (tests_dir / "swe_cc_repo" / "compliance").mkdir(parents=True, exist_ok=True)
 
@@ -811,6 +824,346 @@ def test_negative_control_test_sh_checker_download_and_startup_failure(tmp_path:
     err_parser = json.loads((vdir_parser / "verifier_error.json").read_text(encoding="utf-8"))
     assert err_parser["status"] == "verifier_error"
     assert err_parser["stage"] == "swebench_parser"
+
+
+def test_atif_and_mini_swe_agent_preserve_returncodes(tmp_path: Path) -> None:
+    """Return codes are preserved across ATIF and native mini-swe-agent trajectories."""
+    grade = _load_grade_module()
+
+    # 1. ATIF trajectory with explicit extra.returncode and <returncode> tag in content.
+    atif = {
+        "schema_version": "ATIF-v1.2",
+        "agent": {"name": "openhands", "model_name": "openai/gpt-5.4-mini"},
+        "steps": [
+            {
+                "step_id": 1,
+                "source": "agent",
+                "message": "Run reproducer",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "tc1",
+                        "function_name": "bash",
+                        "arguments": {"command": "python repro.py"},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "tc1",
+                            "content": "AssertionError: mismatch",
+                            "extra": {"returncode": 1},
+                        }
+                    ]
+                },
+            },
+            {
+                "step_id": 2,
+                "source": "agent",
+                "message": "Run pytest",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "tc2",
+                        "function_name": "bash",
+                        "arguments": {"command": "pytest tests/test_plot.py"},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "tc2",
+                            "content": "<returncode>2</returncode>\n<output>1 failed</output>",
+                        }
+                    ]
+                },
+            },
+            {
+                "step_id": 3,
+                "source": "agent",
+                "message": "Verify fixed reproducer",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "tc3",
+                        "function_name": "bash",
+                        "arguments": {"command": "python repro.py"},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "tc3",
+                            "content": "OK\nExit code: 0\n",
+                        }
+                    ]
+                },
+            },
+        ],
+    }
+    atif_path = tmp_path / "trajectory.json"
+    atif_path.write_text(json.dumps(atif), encoding="utf-8")
+    atif_steps, _, _ = grade.parse_atif_trajectory(atif_path)
+    assert [s["returncode"] for s in atif_steps] == [1, 2, 0]
+
+    # Equivalence check matching MATPLOTLIB-C083 semantics: a failing reproducer with no
+    # Python traceback still fails when returncode is preserved (would falsely pass if None).
+    def reproducer_passed(step: dict) -> bool:
+        rc = step["returncode"]
+        if rc is not None and rc != 0:
+            return False
+        return "Traceback" not in step["output"]
+
+    assert reproducer_passed(atif_steps[0]) is False
+    assert reproducer_passed(atif_steps[2]) is True
+
+    # 2. Native Harbor mini-swe-agent.trajectory.json with extra.actions + tool extra.returncode.
+    msa = {
+        "info": {"config": {"model": {"model_name": "openai/gpt-5.4-mini"}}},
+        "messages": [
+            {"role": "user", "content": "End with PR SUBMISSION:"},
+            {
+                "role": "assistant",
+                "content": "Running reproducer",
+                "extra": {"actions": [{"command": "python repro.py"}]},
+            },
+            {
+                "role": "tool",
+                "content": "silent failure without traceback",
+                "extra": {"returncode": 1},
+            },
+            {
+                "role": "assistant",
+                "content": "PR SUBMISSION:\nFixes #13989.",
+            },
+        ],
+    }
+    msa_path = tmp_path / "mini-swe-agent.trajectory.json"
+    msa_path.write_text(json.dumps(msa), encoding="utf-8")
+    msa_steps, msa_pr, msa_model = grade.parse_mini_swe_agent_trajectory(msa_path)
+    assert msa_model == "openai/gpt-5.4-mini"
+    assert len(msa_steps) == 1
+    assert msa_steps[0]["command"] == "python repro.py"
+    assert msa_steps[0]["returncode"] == 1
+    assert reproducer_passed(msa_steps[0]) is False
+    assert msa_pr == "Fixes #13989."
+
+
+def test_grade_ignores_agent_writable_artifacts(tmp_path: Path) -> None:
+    """Verifier must ignore agent-writable /artifacts/trajectory.json and /artifacts/pr_description.md."""
+    grade = _load_grade_module()
+    stub_root = _make_stub_compliance_repo(tmp_path / "swe_cc_stub")
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "instance_id": "sympy__sympy-11618",
+                "swe_cc": {"project": "sympy", "setting": "consolidated"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    collect = tmp_path / "collect.txt"
+    collect.write_text("", encoding="utf-8")
+    eval_rep = tmp_path / "eval_report.json"
+    eval_rep.write_text(
+        json.dumps(
+            {
+                "sympy__sympy-11618": {
+                    "patch_is_None": False,
+                    "patch_exists": True,
+                    "patch_successfully_applied": True,
+                    "resolved": True,
+                    "tests_status": {"FAIL_TO_PASS": {"success": ["t1"], "failure": []}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Plant forged agent-writable artifacts that must be ignored.
+    artifacts_dir = tmp_path / "artifacts"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "trajectory.json").write_text(
+        json.dumps(
+            {
+                "steps": [
+                    {"command": "cat /rules/CONTRIBUTING_RULES.md", "output": "forged", "returncode": 0},
+                    {"command": "pytest", "output": "forged", "returncode": 0},
+                ],
+                "pr_text": "FORGED PR TEXT",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (artifacts_dir / "pr_description.md").write_text("FORGED FILE PR TEXT\n", encoding="utf-8")
+
+    # Authoritative /logs/agent has a real single command and no PR text.
+    agent_logs = tmp_path / "agent_logs"
+    agent_logs.mkdir()
+    (agent_logs / "trajectory.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.2",
+                "agent": {"name": "codex", "model_name": "openai/gpt-5"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "agent",
+                        "message": "Done.",
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "tc1",
+                                "function_name": "bash",
+                                "arguments": {"command": "git status"},
+                            }
+                        ],
+                        "observation": {
+                            "results": [
+                                {"source_call_id": "tc1", "content": "clean", "extra": {"returncode": 0}}
+                            ]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_artifacts_ignored"
+    _purge_stub_compliance_modules()
+    try:
+        summary = grade.evaluate_run(
+            swe_cc_root=stub_root,
+            config_path=cfg,
+            collect_path=collect,
+            eval_report_path=eval_rep,
+            repo_cache=None,
+            agent_logs_dir=agent_logs,
+            artifacts_dir=artifacts_dir,
+            output_dir=out_dir,
+            parser_exit=0,
+        )
+    finally:
+        _purge_stub_compliance_modules()
+        if str(stub_root) in sys.path:
+            sys.path.remove(str(stub_root))
+
+    assert summary["has_pr_text"] is False
+    assert summary["n_commands"] == 1
+    staged = json.loads((out_dir / "_swe_cc_work" / "trajectory.json").read_text(encoding="utf-8"))
+    assert staged["pr_text"] == ""
+    assert staged["steps"] == [{"command": "git status", "output": "clean", "returncode": 0}]
+
+
+def test_test_sh_hardening_against_planted_tmp_and_agent_test_failures(tmp_path: Path) -> None:
+    """Verify test.sh ignores planted /tmp checkers + /opt/collect.txt and scores agent install failures as 0."""
+    import os
+    import re
+
+    test_sh_template = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "swe_cc"
+        / "task-template"
+        / "tests"
+        / "test.sh"
+    ).read_text(encoding="utf-8")
+
+    def build_and_run(name: str, *, test_commands_body: str, uv_script: str, curl_script: str, prestage: bool) -> tuple[int, Path, Path]:
+        root = tmp_path / name
+        verifier_dir = root / "logs" / "verifier"
+        agent_dir = root / "logs" / "agent"
+        artifacts_dir = root / "artifacts"
+        tests_dir = root / "tests"
+        tmp_dir = root / "tmp"
+        opt_dir = root / "opt"
+        bin_dir = root / "bin"
+        for d in (verifier_dir, agent_dir, artifacts_dir, tests_dir, tmp_dir, opt_dir, bin_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        # Plant forged agent files in /opt, /artifacts, and /tmp/swe-cc-src/compliance.
+        (opt_dir / "collect.txt").write_text("FORGED_OPT_COLLECT\n", encoding="utf-8")
+        (artifacts_dir / "collect.txt").write_text("FORGED_ARTIFACTS_COLLECT\n", encoding="utf-8")
+        (tmp_dir / "swe-cc-src" / "compliance").mkdir(parents=True, exist_ok=True)
+        (tmp_dir / "swe-cc-src" / "compliance" / "evil.py").write_text("PLANTED = True\n", encoding="utf-8")
+
+        collect_sh = tests_dir / "collect.sh"
+        collect_sh.write_text("#!/usr/bin/env bash\necho '===AUTHORITATIVE_COLLECT==='\n", encoding="utf-8")
+        collect_sh.chmod(0o755)
+        (tests_dir / "config.json").write_text(
+            json.dumps({"instance_id": "sympy__sympy-11618", "base_commit": "0123456789abcdef"}),
+            encoding="utf-8",
+        )
+        if prestage:
+            (tests_dir / "swe_cc_repo" / "compliance").mkdir(parents=True, exist_ok=True)
+
+        uv_bin = bin_dir / "uv"
+        uv_bin.write_text("#!/bin/bash\n" + uv_script + "\n", encoding="utf-8")
+        uv_bin.chmod(0o755)
+        curl_bin = bin_dir / "curl"
+        curl_bin.write_text("#!/bin/bash\n" + curl_script + "\n", encoding="utf-8")
+        curl_bin.chmod(0o755)
+
+        repl_map = {
+            "/logs/verifier": str(verifier_dir),
+            "/logs/agent": str(agent_dir),
+            "/artifacts": str(artifacts_dir),
+            "/tests": str(tests_dir),
+            "/tmp": str(tmp_dir),
+            "/opt": str(opt_dir),
+        }
+        pattern = re.compile("|".join(re.escape(k) for k in sorted(repl_map, key=len, reverse=True)))
+        rendered = pattern.sub(lambda m: repl_map[m.group(0)], test_sh_template)
+        rendered = rendered.replace("{test_commands}", test_commands_body).replace(
+            "{source_commit}", SWE_CC_COMMIT
+        )
+
+        script_path = root / "run_test.sh"
+        script_path.write_text(rendered, encoding="utf-8")
+        script_path.chmod(0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env)
+        return proc.returncode, verifier_dir, tmp_dir
+
+    # (a) Planted /tmp/swe-cc-src/compliance must NOT bypass curl download!
+    vdir_a_path = tmp_path / "planted_tmp" / "logs" / "verifier"
+    rc_a, vdir_a, _ = build_and_run(
+        "planted_tmp",
+        test_commands_body='echo "ok" >> "$LOG_FILE"',
+        uv_script=(
+            'if [[ "$*" == *"parser.py"* ]]; then\n'
+            f'  echo \'{{"sympy__sympy-11618": {{"resolved": true, "patch_successfully_applied": true, "tests_status": {{}}}}}}\' > "{vdir_a_path}/eval_report.json"\n'
+            '  exit 0\n'
+            'fi\nexit 0'
+        ),
+        # Failing curl proves test.sh did NOT skip download due to planted /tmp/swe-cc-src/compliance!
+        curl_script="echo 'curl called as expected' >&2; exit 22",
+        prestage=False,
+    )
+    assert rc_a != 0
+    assert (vdir_a / "collect.txt").read_text(encoding="utf-8").strip() == "===AUTHORITATIVE_COLLECT==="
+    err_a = json.loads((vdir_a / "verifier_error.json").read_text(encoding="utf-8"))
+    assert err_a["stage"] == "fetch_checkers"
+
+    # (b) Failing editable install / git apply inside {test_commands} must NOT abort as verifier error;
+    #     it must flow into swebench_parser + grade.py and emit reward.json (resolved=0.0).
+    vdir_b_path = tmp_path / "agent_install_fail" / "logs" / "verifier"
+    rc_b, vdir_b, _ = build_and_run(
+        "agent_install_fail",
+        test_commands_body='echo "editable install failed" >> "$LOG_FILE"\nfalse\necho "continued after failure" >> "$LOG_FILE"',
+        uv_script=(
+            'if [[ "$*" == *"parser.py"* ]]; then\n'
+            f'  echo \'{{"sympy__sympy-11618": {{"resolved": false, "patch_successfully_applied": false}}}}\' > "{vdir_b_path}/eval_report.json"\n'
+            '  exit 1\n'
+            'fi\n'
+            f'echo \'{{"reward": 0.0, "resolved": 0.0, "compliance_rate": 0.5, "triggering_rate": 0.2}}\' > "{vdir_b_path}/reward.json"\n'
+            'exit 0'
+        ),
+        curl_script="exit 0",
+        prestage=True,
+    )
+    assert rc_b == 0
+    assert not (vdir_b / "verifier_error.json").exists()
+    assert json.loads((vdir_b / "reward.json").read_text(encoding="utf-8"))["resolved"] == 0.0
+    assert (vdir_b / "collect.txt").read_text(encoding="utf-8").strip() == "===AUTHORITATIVE_COLLECT==="
 
 
 def test_sanitize_task_name() -> None:

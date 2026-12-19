@@ -71,6 +71,7 @@ class HarborTaskPaths:
         self.solve_sh_path = self.solution_dir / "solve.sh"
         self.test_sh_path = self.tests_dir / "test.sh"
         self.grade_py_path = self.tests_dir / "grade.py"
+        self.collect_sh_path = self.tests_dir / "collect.sh"
         self.config_json_path = self.tests_dir / "config.json"
 
 
@@ -324,7 +325,7 @@ class SweCCAdapter:
         paths.solve_sh_path.write_text(solve_sh, encoding="utf-8")
         paths.solve_sh_path.chmod(0o755)
 
-        # 5. tests/ (config.json, grade.py, test.sh)
+        # 5. tests/ (config.json, collect.sh, grade.py, test.sh)
         datum = dict(rec.raw_swebench)
         datum["swe_cc"] = {
             "project": rec.project,
@@ -340,6 +341,9 @@ class SweCCAdapter:
         paths.config_json_path.write_text(
             json.dumps(datum, indent=2) + "\n", encoding="utf-8"
         )
+
+        shutil.copy2(self._collect_sh, paths.collect_sh_path)
+        paths.collect_sh_path.chmod(0o755)
 
         shutil.copy2(self.template_dir / "tests" / "grade.py", paths.grade_py_path)
         paths.grade_py_path.chmod(0o755)

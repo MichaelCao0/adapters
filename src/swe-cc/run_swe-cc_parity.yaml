@@ -1,8 +1,14 @@
 # Parity config for SWE-CC (30-task project-stratified subset covering all 12 repositories).
 # Generate first with:
 #   uv run swe-cc --split parity --setting consolidated --overwrite --output-dir ../../datasets/swe-cc-parity
+#
+# Run three separate single-sample jobs (e.g. --job-name swe-cc-parity-run{1,2,3})
+# and summarize each job directory individually with `uv run swe-cc-summarize` so
+# `original_runs` / `harbor_runs` contain one pooled score per run (ADP-PARITY / ADP-STATS).
+# Keep agent version, model ID, system prompt, step/timeout limits, and setting symmetric
+# with the upstream SWE-CC overlay when running parity experiments.
 jobs_dir: jobs
-n_attempts: 3
+n_samples: 1
 timeout_multiplier: 1.0
 n_concurrent_trials: 4
 quiet: false

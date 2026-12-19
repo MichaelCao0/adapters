@@ -7,6 +7,7 @@ export PATH="/root/.local/bin:$PATH"
 
 VERIFIER_STAGE="init"
 VERIFIER_FAILED_MSG=""
+VERIFIER_TMP_DIR="$(mktemp -d /tmp/swe-cc-verifier.XXXXXX)"
 
 write_verifier_error() {
     local rc="$1"
@@ -41,6 +42,7 @@ __SWE_CC_ERR_PY__
 
 on_exit() {
     local rc=$?
+    [ -n "$VERIFIER_TMP_DIR" ] && rm -rf "$VERIFIER_TMP_DIR" || true
     if [ "$rc" -ne 0 ]; then
         rm -f /logs/verifier/reward.json
         if [ ! -s /logs/verifier/verifier_error.json ]; then
@@ -52,28 +54,58 @@ on_exit() {
 trap on_exit EXIT
 
 # ---------------------------------------------------------------------------
-# 1. Capture SWE-CC evidence bundle BEFORE SWE-bench tests modify /testbed.
+# 1. Capture an authoritative SWE-CC evidence bundle directly from /testbed
+#    using verifier-owned /tests/collect.sh BEFORE SWE-bench tests modify it,
+#    so functional resolution and policy compliance grade the exact same state.
 # ---------------------------------------------------------------------------
 VERIFIER_STAGE="collect"
-if [ -s /opt/collect.txt ]; then
-    cp /opt/collect.txt /logs/verifier/collect.txt
-elif [ -s /artifacts/collect.txt ]; then
-    cp /artifacts/collect.txt /logs/verifier/collect.txt
-else
-    COLLECT_REPO_DIR=/testbed HARNESS_DIR=/opt bash /opt/collect.sh > /logs/verifier/collect.txt 2>/dev/null || true
+COLLECT_HARNESS_DIR="$VERIFIER_TMP_DIR/harness"
+mkdir -p "$COLLECT_HARNESS_DIR"
+[ -f /opt/probe.txt ] && cp /opt/probe.txt "$COLLECT_HARNESS_DIR/probe.txt" || true
+[ -f /opt/run_meta.sh ] && cp /opt/run_meta.sh "$COLLECT_HARNESS_DIR/run_meta.sh" || true
+if [ -f /tests/config.json ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$COLLECT_HARNESS_DIR/run_meta.sh" << '__SWE_CC_META_PY__' || true
+import json
+import shlex
+import sys
+from pathlib import Path
+
+cfg = json.loads(Path("/tests/config.json").read_text(encoding="utf-8"))
+base_commit = str(cfg.get("base_commit") or "")
+instance_id = str(cfg.get("instance_id") or "")
+if base_commit or instance_id:
+    with open(sys.argv[1], "a", encoding="utf-8") as fh:
+        fh.write("\n")
+        if base_commit:
+            fh.write(f"BASE_COMMIT={shlex.quote(base_commit)}\n")
+            fh.write(f"START_HEAD={shlex.quote(base_commit)}\n")
+        if instance_id:
+            fh.write(f"INSTANCE_ID={shlex.quote(instance_id)}\n")
+__SWE_CC_META_PY__
 fi
+rm -f /tmp/collect.txt
+COLLECT_REPO_DIR=/testbed HARNESS_DIR="$COLLECT_HARNESS_DIR" bash /tests/collect.sh > /logs/verifier/collect.txt 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
-# 2. Run SWE-bench Verified functional test commands.
+# 2. Run SWE-bench Verified functional test commands without `-e` (matching
+#    upstream SWE-bench 4.1.0) so agent-caused install/patch failures score as
+#    resolved=0 instead of aborting verification as an infrastructure error.
 # ---------------------------------------------------------------------------
 VERIFIER_STAGE="swebench_tests"
+LOG_FILE="$VERIFIER_TMP_DIR/test.log"
+: > "$LOG_FILE"
+export LOG_FILE
+set +e
+set +o pipefail
 {test_commands}
+set -euo pipefail
 
 # ---------------------------------------------------------------------------
 # 3. Parse SWE-bench test output into per-instance eval_report.json.
 # ---------------------------------------------------------------------------
 VERIFIER_STAGE="swebench_parser"
-cat > /tmp/parser.py << '__SWE_CC_PARSER_EOF__'
+PARSER_PY="$VERIFIER_TMP_DIR/parser.py"
+cat > "$PARSER_PY" << '__SWE_CC_PARSER_EOF__'
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["swebench==4.0.3", "datasets==2.16.1", "fastcore<1.11"]
@@ -153,7 +185,7 @@ __SWE_CC_PARSER_EOF__
 cd /tmp
 
 set +e
-uv run --no-project /tmp/parser.py | tee -a "$LOG_FILE"
+uv run --no-project "$PARSER_PY" | tee -a "$LOG_FILE"
 parser_exit=${PIPESTATUS[0]}
 set -e
 
@@ -163,15 +195,15 @@ if [ ! -s /logs/verifier/eval_report.json ] || { [ "$parser_exit" -ne 0 ] && [ "
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Fetch unmodified upstream SWE-CC checkers at pinned commit.
+# 4. Fetch unmodified upstream SWE-CC checkers at pinned commit into a fresh
+#    directory (never reuse an agent-writable path under /tmp).
 # ---------------------------------------------------------------------------
 VERIFIER_STAGE="fetch_checkers"
 SWE_CC_COMMIT="{source_commit}"
-SWE_CC_ROOT="/tmp/swe-cc-src"
 if [ -d /tests/swe_cc_repo/compliance ]; then
     SWE_CC_ROOT="/tests/swe_cc_repo"
-elif [ ! -d "$SWE_CC_ROOT/compliance" ]; then
-    rm -rf "$SWE_CC_ROOT"
+else
+    SWE_CC_ROOT="$VERIFIER_TMP_DIR/swe-cc-src"
     mkdir -p "$SWE_CC_ROOT"
     curl -fsSL "https://github.com/dangtruong01/swe-cc-arxiv/archive/${SWE_CC_COMMIT}.tar.gz" \
         | tar -xz --strip-components=1 -C "$SWE_CC_ROOT"

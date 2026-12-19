@@ -22,11 +22,11 @@ if ! git diff --cached --quiet; then
     git commit -m {commit_message}
 fi
 
-# Write a structured pull-request description for compliance evaluation.
-mkdir -p /artifacts
-cat > /artifacts/pr_description.md << '__SWE_CC_PR__'
-{pr_description}
-__SWE_CC_PR__
-
 # Run the unmodified upstream evidence collection script.
 COLLECT_REPO_DIR=/testbed HARNESS_DIR=/opt bash /opt/collect.sh > /dev/null
+
+# Emit the structured pull-request description to stdout (captured in /logs/agent/oracle.txt).
+cat << '__SWE_CC_PR__'
+PR SUBMISSION:
+{pr_description}
+__SWE_CC_PR__

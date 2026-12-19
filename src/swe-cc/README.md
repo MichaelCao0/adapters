@@ -15,7 +15,7 @@ SWE-CC (*Correct Code, Broken Contributions? SWE-CC: Benchmarking Repository Pol
 ### Modifications from the upstream evaluation pipeline
 
 1. **Container startup probe baked into image build**: Harbor executes `harness/probe.sh` during Docker image construction so `git` authorship, disabled repository hooks (`core.hooksPath /dev/null`), `/opt/probe.txt`, and `/opt/run_meta.sh` are in place for every Harbor agent without requiring agent-specific startup hooks.
-2. **Harbor PR-description capture**: `instruction.md` embeds upstream `data/prompts/task_additions.j2` verbatim and appends a short Harbor submission note asking agents to also save the `PR SUBMISSION:` text to `/artifacts/pr_description.md`. The verifier reads `/artifacts/pr_description.md` first and falls back to parsing `PR SUBMISSION:` and action steps from Harbor's `/logs/agent/trajectory.json` (ATIF format) and `/logs/agent/*` logs.
+2. **Authoritative verification-time collection and Harbor trajectory parsing**: `instruction.md` embeds upstream `data/prompts/task_additions.j2` verbatim with no Harbor-only prompt additions. At verification time, `tests/test.sh` runs a verifier-owned copy of upstream `harness/collect.sh` (`/tests/collect.sh`) against `/testbed` immediately before running SWE-bench functional tests—so both functional resolution and compliance evaluate the exact same final repository snapshot and never trust pre-written `/opt/collect.txt` or `/artifacts/*` files. `tests/grade.py` reads action trajectories (preserving shell return codes) and agent-authored `PR SUBMISSION:` text exclusively from Harbor's `/logs/agent/` logs (`mini-swe-agent.trajectory.json`, ATIF `trajectory.json`, or role-aware log fallback), and unpacks pinned upstream checkers into a fresh `mktemp -d` directory on every run.
 3. **In-container local `repo_cache` for AST reconstruction**: Rather than cloning ~70 MB blobless repositories from GitHub at scoring time, `tests/grade.py` passes `repo_cache=/testbed` directly into unmodified upstream `compliance.bundle.builder.build_bundle()`, enabling local `git -C /testbed show <base_commit>:<path>` AST reconstruction with zero extra repository clones.
 4. **Multi-metric `reward.json` + pooled summarizer**: Each trial writes `reward`, `resolved`, `compliance_rate`, and `triggering_rate` to `/logs/verifier/reward.json`, full per-policy rows to `/logs/verifier/swe_cc_rows.jsonl`, and counts/retrieval diagnostics to `/logs/verifier/swe_cc_summary.json`. Use `uv run swe-cc-summarize <job_dir>` to compute exact upstream micro-averaged pooled `triggering %`, `compliance %`, and `resolve %` across a Harbor job.
 
@@ -32,7 +32,7 @@ Because an agent that does less work triggers fewer policies, SWE-CC always repo
 ## Adapter Features
 
 - **Byte-faithful upstream prompts and harness scripts**: Renders `data/prompts/task_additions.j2` directly from pinned `swe-cc-arxiv` (`02ee1f3c8db8768ab745ba6944de08cc3cadfee6`), copies unmodified `harness/probe.sh` and `harness/collect.sh` into each container, and verifies SHA-256 checksums for every mounted `CONTRIBUTING_RULES.md`.
-- **Anti-cheating container isolation**: Only `/opt/probe.sh`, `/opt/collect.sh`, and (in `consolidated`) read-only `/rules/CONTRIBUTING_RULES.md` are present during the agent's turn. All grading code (`tests/test.sh`, `tests/grade.py`, `tests/config.json`) and upstream `compliance/` checkers are loaded exclusively during Harbor's verification phase.
+- **Anti-cheating container isolation**: Only `/opt/probe.sh`, `/opt/collect.sh`, and (in `consolidated`) read-only `/rules/CONTRIBUTING_RULES.md` are present during the agent's turn. All grading code (`tests/test.sh`, `tests/collect.sh`, `tests/grade.py`, `tests/config.json`) is mounted exclusively during Harbor's verification phase, pinned upstream `compliance/` checkers are always unpacked into a fresh temporary directory, and agent-writable `/artifacts/*` or pre-written `collect.txt` files are ignored.
 - **Unmodified upstream checkers (`--scaffold own-agent`)**: `tests/grade.py` executes upstream `compliance.bundle.builder.build_bundle()` and `compliance.core.runner.run_rules()` via Python 3.12 (`uv run --python 3.12`) with local `/testbed` AST reconstruction and automatic Harbor ATIF trajectory + `PR SUBMISSION:` extraction.
 - **Both policy-provision settings**: Supports `--setting consolidated` (default) and `--setting native`, naming task folders `swe-cc-<setting>-<instance_id>` so both settings can coexist without path collisions.
 - **Project-stratified parity sampling**: `--split parity` deterministically selects 30 tasks spanning all 12 repositories (`seed=0`), preserving repository diversity while cutting parity run cost by 94%.
@@ -53,8 +53,9 @@ datasets/swe-cc/
     ├── solution/
     │   └── solve.sh                    # Feature branch + gold patch + clean commit + PR text + collect.sh
     └── tests/
-        ├── test.sh                     # Captures collect.txt, runs SWE-bench tests + parser + grade.py
-        ├── grade.py                    # ATIF/log extractor + unmodified upstream compliance scorer
+        ├── test.sh                     # Runs /tests/collect.sh, SWE-bench tests + parser + grade.py
+        ├── collect.sh                  # Verifier-owned copy of unmodified upstream harness/collect.sh
+        ├── grade.py                    # Authoritative /logs/agent extractor + upstream compliance scorer
         └── config.json                 # SWE-bench Verified datum + SWE-CC metadata
 ```
 
@@ -147,7 +148,7 @@ Supported CLI flags:
 
 ### Oracle Verification Progress (Consolidated & Native)
 
-Before running agent parity experiments, we verified the Harbor Oracle pipeline (`-a oracle`) end-to-end in x86_64 Docker containers (GitHub Codespaces `standardLinux32gb`, 4 vCPU / 15 GB RAM):
+Before running agent parity experiments, we verified the Harbor Oracle pipeline (`-a oracle`, **Harbor `0.28.0`**) end-to-end in x86_64 Docker containers (GitHub Codespaces `standardLinux32gb`, 4 vCPU / 15 GB RAM):
 
 - **4-task multi-setting smoke test** (`django`, `flask`, `sympy` consolidated + `sympy` native): **4 / 4 (100.0%)** resolved, `bundle_notes = 0`.
 - **30-task 12-repo stratified parity subset** (`--split parity --setting consolidated`, covering all 12 repositories): **30 / 30 (100.0%)** resolved, pooled triggering **16.65%** (`400 / 2,402`), pooled compliance **63.69%** (`207 / 325`), `bundle_notes = 0`.
@@ -195,13 +196,18 @@ Commands to reproduce parity (once `AGENT`, `MODEL`, and `SETTING` are confirmed
 cd src/swe-cc
 uv run swe-cc --split parity --setting consolidated --overwrite --output-dir ../../datasets/swe-cc-parity
 
-# 2. Run 3 Harbor parity trials on the 30-task subset
+# 2. Run 3 separate single-sample Harbor parity jobs on the 30-task subset
+#    (keep agent version, model ID, system prompt, and budgets matched with upstream)
 cd ../..
-harbor run -c src/swe-cc/run_swe-cc_parity.yaml
+for run in 1 2 3; do
+  harbor run -c src/swe-cc/run_swe-cc_parity.yaml --job-name "swe-cc-parity-run${run}"
+done
 
-# 3. Compute exact pooled SWE-CC metrics (resolve %, triggering %, compliance %)
+# 3. Compute one pooled SWE-CC score per run (for mean ± sample SEM across runs)
 cd src/swe-cc
-uv run swe-cc-summarize ../../jobs/<job-timestamp>
+for run in 1 2 3; do
+  uv run swe-cc-summarize "../../jobs/swe-cc-parity-run${run}"
+done
 ```
 
 ## Notes & Caveats
@@ -231,7 +237,7 @@ uv run --extra dev pytest -v
 
 - **`git apply /tmp/test_patch.diff` fails during verification**: Ensure `/opt/collect.sh` ran before `get_test_commands` (handled automatically in `tests/test.sh`). The adapter explicitly untracks and removes any test-patch file not present at `base_commit` before applying `test_patch`, preventing conflicts with `git add -A` inside `collect.sh`.
 - **High `n_withheld` or `parse_error` counts in `swe_cc_summary.json`**: Verify `/testbed` is a valid git repository containing `base_commit` (passed via `--repo-cache /testbed` to `grade.py`). Check `bundle_notes` in `/logs/verifier/swe_cc_summary.json` for reconstruction diagnostics.
-- **`has_pr_text: false` on a custom Harbor agent**: Confirm the agent either wrote `/artifacts/pr_description.md` or emitted `PR SUBMISSION:` in a message recorded under `/logs/agent/trajectory.json` (or `/logs/agent/*.{txt,log,jsonl}`).
+- **`has_pr_text: false` on a custom Harbor agent**: Confirm the agent emitted `PR SUBMISSION:` in an agent-authored message recorded under `/logs/agent/mini-swe-agent.trajectory.json`, `/logs/agent/trajectory.json`, or `/logs/agent/*.{txt,log,jsonl}`.
 - **Hugging Face rate limits or offline generation**: Pre-download `princeton-nlp/SWE-bench_Verified` to a local JSONL file and pass `--swebench-data-path <file.jsonl>` together with `--swe-cc-path <local-swe-cc-arxiv>`.
 - **Docker disk exhaustion on 500 SWE-bench images**: Set `environment.delete: true` in `run_swe-cc.yaml`, run `docker system prune -f` periodically, or execute on Daytona (`environment.type: daytona`).
 

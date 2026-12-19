@@ -2,12 +2,10 @@
 """SWE-CC verifier: combines SWE-bench functional eval and upstream compliance checkers.
 
 Reads:
-  - /logs/verifier/collect.txt      (stdout of upstream harness/collect.sh)
+  - /logs/verifier/collect.txt      (stdout of verifier-owned /tests/collect.sh)
   - /logs/verifier/eval_report.json (per-instance SWE-bench functional report)
   - /tests/config.json              (SWE-bench + SWE-CC task metadata)
-  - /artifacts/pr_description.md    (optional PR description written by agent/oracle)
-  - /artifacts/trajectory.json      (optional own-agent JSON trajectory)
-  - /logs/agent/*                   (optional ATIF trajectory or agent logs)
+  - /logs/agent/*                   (authoritative Harbor agent logs / ATIF / mini-swe-agent trajectory)
 
 Runs unmodified upstream `compliance` checkers (`--scaffold own-agent`) with
 `/testbed` as the local git `repo_cache` (no external clone required) and writes:
@@ -32,12 +30,19 @@ AGENT_SOURCES = frozenset({"agent", "assistant"})
 EXCLUDED_FALLBACK_FILENAMES = frozenset(
     {
         "trajectory.json",
+        "mini-swe-agent.trajectory.json",
         "prompt.txt",
         "prompt.md",
         "instruction.md",
         "instructions.md",
     }
 )
+RETURNCODE_TAG_RE = re.compile(r"<returncode>\s*(-?\d+)\s*</returncode>", re.IGNORECASE)
+RETURNCODE_LINE_RE = re.compile(
+    r"(?im)^\s*(?:exit\s+code|return\s*code|process\s+exited\s+with\s+(?:code|status)|"
+    r"command\s+exited\s+with\s+(?:code|status))\s*[:=]?\s*(-?\d+)\b"
+)
+RETURNCODE_KEYS = ("returncode", "exit_code", "exit_status", "status_code")
 
 
 class VerifierSetupError(RuntimeError):
@@ -138,12 +143,59 @@ def _tool_call_to_command(tool_call: dict[str, Any]) -> str:
     return json.dumps(args, sort_keys=True)
 
 
-def _observation_map(step: dict[str, Any]) -> dict[str, str]:
-    """Map tool_call_id -> observation content string for one ATIF step."""
+def _coerce_int(value: Any) -> int | None:
+    """Convert an int or integer string to int, rejecting booleans."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"-?\d+", text):
+            return int(text)
+    return None
+
+
+def _extract_returncode_from_mapping(mapping: Any) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    for container in (mapping.get("extra"), mapping):
+        if not isinstance(container, dict):
+            continue
+        for key in RETURNCODE_KEYS:
+            rc = _coerce_int(container.get(key))
+            if rc is not None:
+                return rc
+    return None
+
+
+def _extract_returncode(
+    obs_item: dict[str, Any] | None,
+    step: dict[str, Any] | None,
+    tool_call: dict[str, Any] | None,
+    output: str,
+) -> int | None:
+    """Extract a shell/tool exit status from structured metadata or output markers."""
+    for source in (obs_item, tool_call, step):
+        rc = _extract_returncode_from_mapping(source)
+        if rc is not None:
+            return rc
+    if output:
+        tag_matches = list(RETURNCODE_TAG_RE.finditer(output))
+        if tag_matches:
+            return int(tag_matches[-1].group(1))
+        line_matches = list(RETURNCODE_LINE_RE.finditer(output))
+        if line_matches:
+            return int(line_matches[-1].group(1))
+    return None
+
+
+def _observation_map(step: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Map tool_call_id -> (observation content, raw item dict) for one ATIF step."""
     obs = step.get("observation")
     if not isinstance(obs, dict):
         return {}
-    out: dict[str, str] = {}
+    out: dict[str, tuple[str, dict[str, Any]]] = {}
     results = obs.get("results") or []
     if isinstance(results, list):
         for idx, item in enumerate(results):
@@ -153,8 +205,94 @@ def _observation_map(step: dict[str, Any]) -> dict[str, str]:
             content = item.get("content")
             if isinstance(content, list):
                 content = "\n".join(str(x) for x in content)
-            out[key] = "" if content is None else str(content)
+            out[key] = ("" if content is None else str(content), item)
     return out
+
+
+def parse_mini_swe_agent_trajectory(
+    path: Path,
+) -> tuple[list[dict[str, Any]], str | None, str | None]:
+    """Parse native Harbor `/logs/agent/mini-swe-agent.trajectory.json`."""
+    if not path.is_file():
+        return [], None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return [], None, None
+    if not isinstance(data, dict):
+        return [], None, None
+
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return [], None, None
+
+    info = data.get("info") if isinstance(data.get("info"), dict) else {}
+    cfg_model = ((info.get("config") or {}).get("model") or {}) if isinstance(info.get("config"), dict) else {}
+    raw_model = info.get("model") or cfg_model.get("model_name")
+    model_name = str(raw_model).strip() or None if isinstance(raw_model, str) else None
+
+    own_steps: list[dict[str, Any]] = []
+    assistant_messages: list[str] = []
+
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        content = msg.get("content")
+        if role in AGENT_SOURCES and isinstance(content, str) and content.strip():
+            assistant_messages.append(content)
+
+        actions = (msg.get("extra") or {}).get("actions") if isinstance(msg.get("extra"), dict) else None
+        if isinstance(actions, list) and actions:
+            obs_msgs = [
+                m
+                for m in messages[idx + 1 : idx + 1 + len(actions)]
+                if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "tool"
+            ]
+            for offset, action in enumerate(actions):
+                if not isinstance(action, dict):
+                    continue
+                cmd = str(action.get("command") or "").strip()
+                obs_msg = obs_msgs[offset] if offset < len(obs_msgs) else {}
+                obs_content = obs_msg.get("content")
+                output = obs_content if isinstance(obs_content, str) else ""
+                rc = _extract_returncode(obs_msg, msg, action, output)
+                own_steps.append({"command": cmd, "output": output, "returncode": rc})
+            continue
+
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            obs_by_id: dict[str, dict[str, Any]] = {}
+            obs_list: list[dict[str, Any]] = []
+            for follow in messages[idx + 1 :]:
+                if not isinstance(follow, dict):
+                    continue
+                if str(follow.get("role") or "").strip().lower() != "tool":
+                    break
+                obs_list.append(follow)
+                cid = follow.get("tool_call_id")
+                if cid:
+                    obs_by_id[str(cid)] = follow
+            for offset, tc in enumerate(tool_calls):
+                if not isinstance(tc, dict):
+                    continue
+                fn_dict = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                cmd = _tool_call_to_command(fn_dict)
+                cid = str(tc.get("id") or tc.get("tool_call_id") or "")
+                obs_msg = obs_by_id.get(cid) or (obs_list[offset] if offset < len(obs_list) else {})
+                obs_content = obs_msg.get("content")
+                output = obs_content if isinstance(obs_content, str) else ""
+                rc = _extract_returncode(obs_msg, msg, tc, output)
+                own_steps.append({"command": cmd, "output": output, "returncode": rc})
+
+    pr_text: str | None = None
+    for msg_text in reversed(assistant_messages):
+        extracted = extract_pr_after_marker(msg_text)
+        if extracted:
+            pr_text = extracted
+            break
+
+    return own_steps, pr_text, model_name
 
 
 def parse_atif_trajectory(path: Path) -> tuple[list[dict[str, Any]], str | None, str | None]:
@@ -212,14 +350,20 @@ def parse_atif_trajectory(path: Path) -> tuple[list[dict[str, Any]], str | None,
         if not isinstance(tool_calls, list) or not tool_calls:
             continue
         obs_by_id = _observation_map(step)
-        obs_fallback = next(iter(obs_by_id.values()), "")
+        obs_fallback = next(iter(obs_by_id.values()), ("", None))
         for idx, tc in enumerate(tool_calls):
             if not isinstance(tc, dict):
                 continue
             cmd = _tool_call_to_command(tc)
             tc_id = str(tc.get("tool_call_id") or f"__idx_{idx}")
-            output = obs_by_id.get(tc_id, obs_fallback if len(tool_calls) == 1 else "")
-            own_steps.append({"command": cmd, "output": output, "returncode": None})
+            if tc_id in obs_by_id:
+                output, obs_item = obs_by_id[tc_id]
+            elif len(tool_calls) == 1:
+                output, obs_item = obs_fallback
+            else:
+                output, obs_item = "", None
+            rc = _extract_returncode(obs_item, step, tc, output)
+            own_steps.append({"command": cmd, "output": output, "returncode": rc})
 
     pr_text: str | None = None
     for msg in reversed(agent_messages):
@@ -399,17 +543,6 @@ def load_eval_report(
     return resolved, inst_report
 
 
-def load_pr_description_file(path: Path) -> str | None:
-    """Read /artifacts/pr_description.md and strip an optional leading PR SUBMISSION: prefix."""
-    if not path.is_file():
-        return None
-    raw = path.read_text(encoding="utf-8", errors="replace").strip()
-    if not raw:
-        return None
-    stripped = PR_MARKER_RE.sub("", raw, count=1).strip() if PR_MARKER_RE.match(raw) else raw
-    return stripped or raw
-
-
 def evaluate_run(
     *,
     swe_cc_root: Path,
@@ -418,7 +551,7 @@ def evaluate_run(
     eval_report_path: Path,
     repo_cache: Path | None,
     agent_logs_dir: Path,
-    artifacts_dir: Path,
+    artifacts_dir: Path | None = None,
     output_dir: Path,
     parser_exit: int | None = None,
 ) -> dict[str, Any]:
@@ -470,16 +603,18 @@ def evaluate_run(
         else ""
     )
 
-    # Gather agent trajectory steps, PR text, and model identity.
+    # Gather agent trajectory steps, PR text, and model identity strictly from
+    # Harbor's authoritative /logs/agent directory (never from agent-writable /artifacts).
+    _ = artifacts_dir
     steps: list[dict[str, Any]] = []
     pr_text: str | None = None
     model_name: str | None = None
     parsed_trajectories: set[Path] = set()
 
-    own_traj_file = artifacts_dir / "trajectory.json"
-    if own_traj_file.is_file():
-        parsed_trajectories.add(own_traj_file)
-        steps, pr_text, model_name = parse_atif_trajectory(own_traj_file)
+    msa_traj_file = agent_logs_dir / "mini-swe-agent.trajectory.json"
+    if msa_traj_file.is_file():
+        parsed_trajectories.add(msa_traj_file)
+        steps, pr_text, model_name = parse_mini_swe_agent_trajectory(msa_traj_file)
 
     atif_traj_file = agent_logs_dir / "trajectory.json"
     if atif_traj_file.is_file():
@@ -493,10 +628,7 @@ def evaluate_run(
             if not model_name and atif_model:
                 model_name = atif_model
 
-    file_pr = load_pr_description_file(artifacts_dir / "pr_description.md")
-    if file_pr:
-        pr_text = file_pr
-    elif not pr_text:
+    if not pr_text:
         pr_text = scan_logs_for_pr_text(
             agent_logs_dir, exclude_paths=parsed_trajectories
         )
@@ -641,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--parser-exit", type=int, default=None)
     parser.add_argument("--repo-cache", type=Path, default=Path("/testbed"))
     parser.add_argument("--agent-logs", type=Path, default=Path("/logs/agent"))
-    parser.add_argument("--artifacts-dir", type=Path, default=Path("/artifacts"))
+    parser.add_argument("--artifacts-dir", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("/logs/verifier"))
     args = parser.parse_args(argv)
 

@@ -267,6 +267,12 @@ def get_test_commands(
     quoted_test_files = " ".join(shlex.quote(path) for path in test_files)
 
     lines: list[str] = [
+        'LOG_FILE="${LOG_FILE:-$(mktemp)}"',
+        "export LOG_FILE",
+        'TEST_PATCH_FILE="$(mktemp)"',
+        "exec 3>&1 4>&2",
+        'exec > >(tee -a "$LOG_FILE") 2>&1',
+        "",
         f"cd {repo_directory}",
         "set +x",
         "source /opt/miniconda3/bin/activate",
@@ -285,22 +291,18 @@ def get_test_commands(
             reset_test_patch_files,
             cleanup_block,
             "",
-            f"printf '%s\\n' {shlex.quote(test_patch)} > /tmp/test_patch.diff",
-            "git apply --check /tmp/test_patch.diff",
-            "git apply /tmp/test_patch.diff",
-            "",
-            "LOG_FILE=$(mktemp)",
-            "export LOG_FILE",
-            "exec 3>&1 4>&2",
-            'exec > >(tee "$LOG_FILE") 2>&1',
-            "",
-            "set +x",
-            f"{test_command} {quoted_test_files} || true",
+            f"printf '%s\\n' {shlex.quote(test_patch)} > \"$TEST_PATCH_FILE\"",
+            'if git apply --check "$TEST_PATCH_FILE" && git apply "$TEST_PATCH_FILE"; then',
+            "    set +x",
+            f"    {test_command} {quoted_test_files} || true",
+            "else",
+            '    echo "SWE_CC_TEST_PATCH_APPLY_FAILED"',
+            "fi",
             "exec 1>&3 2>&4",
             "",
             reset_test_patch_files,
             cleanup_block,
-            "rm -f /tmp/test_patch.diff",
+            'rm -f "$TEST_PATCH_FILE"',
         ]
     )
     return "\n".join(lines)
