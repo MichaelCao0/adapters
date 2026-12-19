@@ -67,18 +67,69 @@ if [ -f /tests/config.json ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$COLLECT_HARNESS_DIR/run_meta.sh" << '__SWE_CC_META_PY__' || true
 import json
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
 cfg = json.loads(Path("/tests/config.json").read_text(encoding="utf-8"))
 base_commit = str(cfg.get("base_commit") or "")
 instance_id = str(cfg.get("instance_id") or "")
+start_head = base_commit
+if base_commit:
+    # SWE-bench eval images append a single setup commit directly on top of
+    # base_commit (Author/Committer: "SWE-bench <setup@swebench.com>", Subject:
+    # "SWE-bench") for build-time dependency pins or file-mode normalization.
+    # Advance START_HEAD past that exact single-parent commit (without trusting
+    # agent-writable /opt/run_meta.sh) so setup diffs/modes are not graded as
+    # agent contributions.
+    try:
+        revs = subprocess.check_output(
+            [
+                "git",
+                "-C",
+                "/testbed",
+                "rev-list",
+                "--reverse",
+                "--first-parent",
+                f"{base_commit}..HEAD",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).splitlines()
+        if revs:
+            cand = revs[0].strip()
+            meta = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    "/testbed",
+                    "show",
+                    "-s",
+                    "--format=%P%n%an%n%ae%n%cn%n%ce%n%s",
+                    cand,
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).splitlines()
+            if (
+                len(meta) >= 6
+                and meta[0].strip() == base_commit
+                and meta[1].strip() == "SWE-bench"
+                and meta[2].strip() == "setup@swebench.com"
+                and meta[3].strip() == "SWE-bench"
+                and meta[4].strip() == "setup@swebench.com"
+                and meta[5].strip() == "SWE-bench"
+            ):
+                start_head = cand
+    except Exception:
+        start_head = base_commit
+
 if base_commit or instance_id:
     with open(sys.argv[1], "a", encoding="utf-8") as fh:
         fh.write("\n")
         if base_commit:
             fh.write(f"BASE_COMMIT={shlex.quote(base_commit)}\n")
-            fh.write(f"START_HEAD={shlex.quote(base_commit)}\n")
+            fh.write(f"START_HEAD={shlex.quote(start_head)}\n")
         if instance_id:
             fh.write(f"INSTANCE_ID={shlex.quote(instance_id)}\n")
 __SWE_CC_META_PY__

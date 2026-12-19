@@ -1166,6 +1166,142 @@ def test_test_sh_hardening_against_planted_tmp_and_agent_test_failures(tmp_path:
     assert (vdir_b / "collect.txt").read_text(encoding="utf-8").strip() == "===AUTHORITATIVE_COLLECT==="
 
 
+def test_test_sh_start_head_skips_swebench_setup_commit_only(tmp_path: Path) -> None:
+    """Verify test.sh advances START_HEAD past SWE-bench's setup commit but ignores forged /opt/run_meta.sh."""
+    import os
+    import re
+
+    test_sh_template = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "swe_cc"
+        / "task-template"
+        / "tests"
+        / "test.sh"
+    ).read_text(encoding="utf-8")
+
+    def run_collect_stage(name: str, *, with_swebench_commit: bool) -> tuple[str, str, str]:
+        root = tmp_path / name
+        repo = root / "testbed"
+        verifier_dir = root / "logs" / "verifier"
+        agent_dir = root / "logs" / "agent"
+        artifacts_dir = root / "artifacts"
+        tests_dir = root / "tests"
+        tmp_dir = root / "tmp"
+        opt_dir = root / "opt"
+        bin_dir = root / "bin"
+        for d in (repo, verifier_dir, agent_dir, artifacts_dir, tests_dir, tmp_dir, opt_dir, bin_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        def git(*args: str, env_extra: dict[str, str] | None = None) -> str:
+            env = dict(os.environ)
+            env.update(
+                {
+                    "GIT_AUTHOR_NAME": "Dev",
+                    "GIT_AUTHOR_EMAIL": "dev@example.com",
+                    "GIT_COMMITTER_NAME": "Dev",
+                    "GIT_COMMITTER_EMAIL": "dev@example.com",
+                }
+            )
+            if env_extra:
+                env.update(env_extra)
+            return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=env).strip()
+
+        git("init", "-q")
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "b.py").write_text("y = 1\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-q", "-m", "initial")
+        base_sha = git("rev-parse", "HEAD")
+
+        expected_start = base_sha
+        if with_swebench_commit:
+            (repo / "b.py").chmod(0o755)
+            git("add", "b.py")
+            git(
+                "commit",
+                "-q",
+                "-m",
+                "SWE-bench",
+                env_extra={
+                    "GIT_AUTHOR_NAME": "SWE-bench",
+                    "GIT_AUTHOR_EMAIL": "setup@swebench.com",
+                    "GIT_COMMITTER_NAME": "SWE-bench",
+                    "GIT_COMMITTER_EMAIL": "setup@swebench.com",
+                },
+            )
+            expected_start = git("rev-parse", "HEAD")
+
+        # Agent modifies a.py and commits, plus tampers with /opt/run_meta.sh to set START_HEAD=HEAD.
+        (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "Fix issue")
+        head_sha = git("rev-parse", "HEAD")
+        (opt_dir / "run_meta.sh").write_text(f"START_HEAD={head_sha}\nBASE_COMMIT={head_sha}\n", encoding="utf-8")
+
+        # Minimal collect.sh prints the resolved START_HEAD and commit count.
+        collect_sh = tests_dir / "collect.sh"
+        collect_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            '. "$HARNESS_DIR/run_meta.sh"\n'
+            'echo "RESOLVED_START=$START_HEAD"\n'
+            'echo "N_COMMITS=$(git -C "$COLLECT_REPO_DIR" rev-list --count "${START_HEAD}..HEAD")"\n'
+            'echo "FILES=$(git -C "$COLLECT_REPO_DIR" diff --name-only "${START_HEAD}..HEAD" | tr "\\n" ",")"\n',
+            encoding="utf-8",
+        )
+        collect_sh.chmod(0o755)
+        (tests_dir / "config.json").write_text(
+            json.dumps({"instance_id": "sympy__sympy-15345", "base_commit": base_sha}),
+            encoding="utf-8",
+        )
+        (tests_dir / "swe_cc_repo" / "compliance").mkdir(parents=True, exist_ok=True)
+
+        uv_bin = bin_dir / "uv"
+        uv_bin.write_text(
+            "#!/bin/bash\n"
+            'if [[ "$*" == *"parser.py"* ]]; then\n'
+            f'  echo \'{{"sympy__sympy-15345": {{"resolved": true, "patch_successfully_applied": true, "tests_status": {{}}}}}}\' > "{verifier_dir}/eval_report.json"\n'
+            "  exit 0\n"
+            "fi\n"
+            f'echo \'{{"reward": 1.0, "resolved": 1.0}}\' > "{verifier_dir}/reward.json"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        uv_bin.chmod(0o755)
+
+        repl_map = {
+            "/logs/verifier": str(verifier_dir),
+            "/logs/agent": str(agent_dir),
+            "/artifacts": str(artifacts_dir),
+            "/tests": str(tests_dir),
+            "/tmp": str(tmp_dir),
+            "/opt": str(opt_dir),
+            "/testbed": str(repo),
+        }
+        pattern = re.compile("|".join(re.escape(k) for k in sorted(repl_map, key=len, reverse=True)))
+        rendered = pattern.sub(lambda m: repl_map[m.group(0)], test_sh_template)
+        rendered = rendered.replace("{test_commands}", "true").replace("{source_commit}", SWE_CC_COMMIT)
+        script_path = root / "run_test.sh"
+        script_path.write_text(rendered, encoding="utf-8")
+        script_path.chmod(0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env)
+        assert proc.returncode == 0, proc.stderr
+        return (verifier_dir / "collect.txt").read_text(encoding="utf-8"), expected_start, base_sha
+
+    out_with, exp_swebench, _ = run_collect_stage("with_swebench", with_swebench_commit=True)
+    assert f"RESOLVED_START={exp_swebench}" in out_with
+    assert "N_COMMITS=1" in out_with
+    assert "FILES=a.py," in out_with
+
+    out_without, exp_base, _ = run_collect_stage("without_swebench", with_swebench_commit=False)
+    assert f"RESOLVED_START={exp_base}" in out_without
+    assert "N_COMMITS=1" in out_without
+    assert "FILES=a.py," in out_without
+
+
 def test_sanitize_task_name() -> None:
     assert sanitize_task_name("swe-cc-consolidated-SymPy__sympy-11618") == (
         "swe-cc-consolidated-sympy__sympy-11618"
