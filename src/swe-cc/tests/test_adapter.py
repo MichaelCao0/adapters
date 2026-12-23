@@ -9,8 +9,6 @@ import sys
 import tomllib
 from pathlib import Path
 
-import pytest
-
 from swe_cc.adapter import SweCCAdapter
 from swe_cc.summarize import summarize_job
 from swe_cc.utils import (
@@ -201,7 +199,7 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
         assert "PR SUBMISSION:" in solve_sh_text
         assert "/artifacts/pr_description.md" not in solve_sh_text
         for script in (task_dir / "solution" / "solve.sh", task_dir / "tests" / "test.sh"):
-            res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+            res = subprocess.run(["bash", "-n", str(script)], check=False, capture_output=True, text=True)
             assert res.returncode == 0, f"bash -n failed for {script}: {res.stderr}"
 
     # Verify Django oracle commit convention vs non-Django.
@@ -772,7 +770,7 @@ def test_negative_control_test_sh_checker_download_and_startup_failure(tmp_path:
 
         env = dict(os.environ)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-        proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env)
+        proc = subprocess.run(["bash", str(script_path)], check=False, capture_output=True, text=True, env=env)
         return proc.returncode, verifier_dir
 
     valid_eval_writer = (
@@ -1120,7 +1118,7 @@ def test_test_sh_hardening_against_planted_tmp_and_agent_test_failures(tmp_path:
 
         env = dict(os.environ)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-        proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env)
+        proc = subprocess.run(["bash", str(script_path)], check=False, capture_output=True, text=True, env=env)
         return proc.returncode, verifier_dir, tmp_dir
 
     # (a) Planted /tmp/swe-cc-src/compliance must NOT bypass curl download!
@@ -1287,7 +1285,7 @@ def test_test_sh_start_head_skips_swebench_setup_commit_only(tmp_path: Path) -> 
 
         env = dict(os.environ)
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-        proc = subprocess.run(["bash", str(script_path)], capture_output=True, text=True, env=env)
+        proc = subprocess.run(["bash", str(script_path)], check=False, capture_output=True, text=True, env=env)
         assert proc.returncode == 0, proc.stderr
         return (verifier_dir / "collect.txt").read_text(encoding="utf-8"), expected_start, base_sha
 
@@ -1307,3 +1305,33 @@ def test_sanitize_task_name() -> None:
         "swe-cc-consolidated-sympy__sympy-11618"
     )
     assert sanitize_task_name("foo/bar baz") == "foo-bar-baz"
+
+
+def test_test_sh_parser_avoids_network_make_test_spec() -> None:
+    """Embedded SWE-bench parser builds minimal TestSpec offline without make_test_spec()."""
+    import ast
+
+    test_sh_text = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "swe_cc"
+        / "task-template"
+        / "tests"
+        / "test.sh"
+    ).read_text(encoding="utf-8")
+    marker_start = "cat > \"$PARSER_PY\" << '__SWE_CC_PARSER_EOF__'\n"
+    marker_end = "\n__SWE_CC_PARSER_EOF__"
+    assert marker_start in test_sh_text
+    parser_src = test_sh_text.split(marker_start, 1)[1].split(marker_end, 1)[0]
+    tree = ast.parse(parser_src, filename="embedded_parser.py")
+    names_used = {
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+    } | {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    assert "make_test_spec" not in names_used
+    assert "SimpleNamespace" in names_used
+    assert "FAIL_TO_PASS=" in parser_src and "PASS_TO_PASS=" in parser_src

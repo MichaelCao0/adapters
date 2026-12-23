@@ -159,12 +159,13 @@ PARSER_PY="$VERIFIER_TMP_DIR/parser.py"
 cat > "$PARSER_PY" << '__SWE_CC_PARSER_EOF__'
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["swebench==4.0.3", "datasets==2.16.1", "fastcore<1.11"]
+# dependencies = ["swebench==4.1.0", "datasets==2.16.1", "fastcore<1.11"]
 # ///
 
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 from swebench.harness.constants import (
     END_TEST_OUTPUT,
@@ -181,12 +182,26 @@ from swebench.harness.grading import (
     get_logs_eval,
     get_resolution_status,
 )
-from swebench.harness.test_spec.test_spec import make_test_spec
 
 with open("/tests/config.json", "r", encoding="utf-8") as fh:
     datum = json.load(fh)
 
-test_spec = make_test_spec(datum)
+
+def _from_json_or_list(key):
+    val = datum.get(key, [])
+    return json.loads(val) if isinstance(val, str) else list(val)
+
+
+# Build the minimal TestSpec surface needed by get_logs_eval / MAP_REPO_TO_PARSER
+# without calling make_test_spec(), which fetches requirements from raw.githubusercontent.com
+# only to build unused environment-setup scripts.
+test_spec = SimpleNamespace(
+    instance_id=datum[KEY_INSTANCE_ID],
+    repo=datum["repo"],
+    version=datum["version"],
+    FAIL_TO_PASS=_from_json_or_list(FAIL_TO_PASS),
+    PASS_TO_PASS=_from_json_or_list(PASS_TO_PASS),
+)
 instance_id = datum[KEY_INSTANCE_ID]
 report_map = {
     instance_id: {

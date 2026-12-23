@@ -35,7 +35,7 @@ Because an agent that does less work triggers fewer policies, SWE-CC always repo
 - **Anti-cheating container isolation**: Only `/opt/probe.sh`, `/opt/collect.sh`, and (in `consolidated`) read-only `/rules/CONTRIBUTING_RULES.md` are present during the agent's turn. All grading code (`tests/test.sh`, `tests/collect.sh`, `tests/grade.py`, `tests/config.json`) is mounted exclusively during Harbor's verification phase, pinned upstream `compliance/` checkers are always unpacked into a fresh temporary directory, and agent-writable `/artifacts/*` or pre-written `collect.txt` files are ignored.
 - **Unmodified upstream checkers (`--scaffold own-agent`)**: `tests/grade.py` executes upstream `compliance.bundle.builder.build_bundle()` and `compliance.core.runner.run_rules()` via Python 3.12 (`uv run --python 3.12`) with local `/testbed` AST reconstruction and automatic Harbor ATIF trajectory + `PR SUBMISSION:` extraction.
 - **Both policy-provision settings**: Supports `--setting consolidated` (default) and `--setting native`, naming task folders `swe-cc-<setting>-<instance_id>` so both settings can coexist without path collisions.
-- **Project-stratified parity sampling**: `--split parity` deterministically selects 30 tasks spanning all 12 repositories (`seed=0`), preserving repository diversity while cutting parity run cost by 94%.
+- **Project-stratified parity sampling**: `--split parity` deterministically selects 30 tasks spanning all 12 repositories (`seed=0`), preserving repository diversity while reducing the number of tasks per run by 94%.
 - **Exact upstream pooled metric aggregation**: Bundled `swe-cc-summarize` CLI computes pooled micro-averaged `resolve %`, `triggering %`, and `compliance %` matching `swe-cc-arxiv/scripts/summarize.py`.
 
 ## Generated Task Structure
@@ -65,6 +65,8 @@ Adapter directory structure:
 src/swe-cc/
 ├── .python-version
 ├── pyproject.toml
+├── uv.lock
+├── parity/                 # prepare.py, regrade.py and compare.py
 ├── README.md
 ├── adapter_metadata.json
 ├── parity_experiment.json
@@ -88,7 +90,8 @@ src/swe-cc/
 │               ├── test.sh
 │               └── grade.py
 └── tests/
-    └── test_adapter.py
+    ├── test_adapter.py
+    └── test_parity_alignment.py
 ```
 
 ## Run Evaluation / Harness
@@ -105,8 +108,8 @@ harbor trial start -p datasets/swe-cc/swe-cc-consolidated-sympy__sympy-11618 -a 
 # Full 500-task reference config (defaults to oracle agent)
 harbor run -c src/swe-cc/run_swe-cc.yaml
 
-# 30-task stratified parity config (edit agent/model as needed)
-harbor run -c src/swe-cc/run_swe-cc_parity.yaml
+# For this example use parity/prepare.py with --out ../../datasets/swe-cc-aligned from src/swe-cc
+harbor run -c src/swe-cc/run_swe-cc_parity.yaml --override-memory-mb 1280
 
 # Compute exact upstream pooled micro-averaged triggering / compliance / resolve rates
 cd src/swe-cc
@@ -146,7 +149,7 @@ Supported CLI flags:
 
 ## Comparison with Original Benchmark (Parity)
 
-### Oracle Verification Progress (Consolidated & Native)
+### Historical Oracle verification
 
 Before running agent parity experiments, we verified the Harbor Oracle pipeline (`-a oracle`, **Harbor `0.28.0`**) end-to-end across all **500 / 500** tasks in x86_64 Docker containers (415 tasks on GitHub Codespaces `standardLinux32gb`, 4 vCPU / 15 GB RAM; the remaining 84 `sphinx`/`sympy` tasks plus `django__django-15022` on x86_64 Alibaba Cloud Linux 3 ECS with the hardened verifier and `START_HEAD` setup-commit resolution):
 
@@ -178,40 +181,110 @@ Diagnosed non-passing Oracle trials (5 of 500, all known upstream SWE-bench Veri
 - `astropy__astropy-7606` (upstream dataset defect): All 242/242 pytest cases pass (`242 passed in 2.45s`), but SWE-bench Verified's `PASS_TO_PASS` expects `test_compose_roundtrip[]` whereas `pytest 3.3.1` emits `test_compose_roundtrip[unit0]`. This is the same upstream issue documented in Harbor's `src/swebench/README.md` (`Missing test in listed dataset`).
 - `psf__requests-1724`, `psf__requests-1766`, `psf__requests-1921`, `psf__requests-2317` (upstream non-hermetic `httpbin.org` dependency): These four legacy `requests` suites make live HTTP/HTTPS calls to public `httpbin.org`, encountering `HTTP 429 Too Many Requests` under concurrent execution and `SSL: CERTIFICATE_VERIFY_FAILED` against the 2013 bundled CA store. The other four `requests` tasks (`1142`, `2931`, `5414`, `6028`) passed 4/4.
 
-### Agent Parity Status
+### Agent comparison
 
-> **Status**: WIP — symmetric agent parity runs have not yet been executed. All 500/500 Oracle tasks are verified; the table below will be populated once symmetric parity experiments (3 runs per side on the 30-task stratified subset across all 12 repositories) are completed with a confirmed agent and model.
+[Upstream SWE-CC](https://github.com/dangtruong01/swe-cc-arxiv/tree/02ee1f3c8db8768ab745ba6944de08cc3cadfee6) · [Original reproduction fork](https://github.com/MichaelCao0/swe-cc-arxiv/tree/c594bf1da6aa27ff3916effe353bd30f5ab7d160/harbor_parity) · [Adapter #87](https://github.com/harbor-index/adapters/pull/87) · [Dataset #405](https://github.com/harbor-framework/harbor-datasets/pull/405) · [Parity #402](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/402) · [Pinned results](https://huggingface.co/datasets/MichaelCaoo/swe-cc-parity-experiments/tree/4370ae190e3909a4969c8467c1fd7882d6e41307/adapters/swe-cc) · [Scoring audit](https://huggingface.co/datasets/MichaelCaoo/swe-cc-parity-experiments/blob/4370ae190e3909a4969c8467c1fd7882d6e41307/adapters/swe-cc/audit/REVIEW.md)
 
-| Agent | Model | Metric | Number of Runs | Dataset Size | Original Benchmark Performance | Harbor Adapter Performance |
-| --- | --- | --- | --- | --- | --- | --- |
-| TBD | TBD | resolve_rate | 3 | 30 (6% of 500) | TBD | TBD |
-| TBD | TBD | compliance_rate | 3 | 30 (6% of 500) | TBD | TBD |
-| TBD | TBD | triggering_rate | 3 | 30 (6% of 500) | TBD | TBD |
+Scores are percentages. Each side has three rounds on the same 30 tasks.
+Uncertainty is the sample standard deviation across rounds divided by √3.
 
-Commands to reproduce parity (once `AGENT`, `MODEL`, and `SETTING` are confirmed):
+| Agent | Model | Metric | Runs | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
+|---|---|---|---:|---:|---:|---:|
+| mini-swe-agent@2.4.5 | deepseek/deepseek-flash | resolve_rate | 3 | 30 (6%) | 95.5556 ± 1.1111 | 96.6667 ± 0.0000 |
+| mini-swe-agent@2.4.5 | deepseek/deepseek-flash | compliance_rate | 3 | 30 (6%) | 69.5052 ± 0.5610 | 69.1915 ± 0.9378 |
+| mini-swe-agent@2.4.5 | deepseek/deepseek-flash | triggering_rate | 3 | 30 (6%) | 28.2542 ± 0.0773 | 27.5465 ± 0.3600 |
+
+**Two of the three run ranges overlap.** Triggering counts were 681, 680 and
+675 on Original and 645, 666 and 674 on Harbor, out of 2,402 rules each round.
+The nearest endpoints differ by one activation (0.04163 percentage points).
+The difference in means is −0.70774 percentage points, Harbor minus Original.
+We report this agent/model combination as unmatched. All 180 scored submissions
+are included. The range check uses the unrounded scores in [parity_experiment.json](parity_experiment.json).
+
+Both scoring paths read each saved submission with the same test report,
+base revision and collection. They agreed on 14,412 policy decisions and
+18,606 individual test results. The wrappers share upstream checkers and
+SWE-bench 4.1.0 parsers. This comparison can detect integration differences
+but cannot detect shared upstream errors. On 17 of the 30 tasks, trigger counts
+varied between repeats on at least one side. For Matplotlib 24570, the three
+submissions with an API change note triggered 21 rules each. The other three
+triggered 13 each. Sampling is a plausible contributor. The timing and CPU
+differences prevent a causal attribution.
+
+### Reproduce the comparison
+
+To verify the published counts without Docker or inference, download the
+[pinned evidence directory](https://huggingface.co/datasets/MichaelCaoo/swe-cc-parity-experiments/tree/4370ae190e3909a4969c8467c1fd7882d6e41307/adapters/swe-cc), then run `python3 -B verify.py` from
+that directory. The [offline audit](https://huggingface.co/datasets/MichaelCaoo/swe-cc-parity-experiments/tree/4370ae190e3909a4969c8467c1fd7882d6e41307/adapters/swe-cc/audit) recomputes the score
+tables with `python3 -B summarize.py` inside `audit/`. The data is mirrored in
+the same directory structure because the shared dataset exceeded its file quota.
+
+For a fresh comparison, use Python 3.12, uv, Harbor 0.30.0, linux/amd64 Docker
+and a locally configured provider account. Run these commands from the adapter
+repository root. The plan step only prints the 90 native commands.
 
 ```bash
-# 1. Generate the 30-task project-stratified Harbor dataset
+export WORK="$(mktemp -d)"
+export NATIVE="$WORK/swe-cc-arxiv"
+git clone -b harbor-parity https://github.com/MichaelCao0/swe-cc-arxiv.git "$NATIVE"
+git -C "$NATIVE" checkout --detach c594bf1da6aa27ff3916effe353bd30f5ab7d160
 cd src/swe-cc
-uv run swe-cc --split parity --setting consolidated --overwrite --output-dir ../../datasets/swe-cc-parity
+uv run --locked python "$NATIVE/harbor_parity/prepare_data.py" "$WORK/subset"
+export SUBSET_JSONL="$WORK/subset/test.jsonl"
+uv run --locked python parity/prepare.py --dataset "$SUBSET_JSONL" \
+  --upstream "$NATIVE" --out "$WORK/aligned" \
+  --original-hashes "$NATIVE/harbor_parity/prompt_hashes.json"
+original() {
+  uv run --locked python "$NATIVE/harbor_parity/original.py" "$@" \
+    --data "$SUBSET_JSONL" --tasks "$WORK/aligned/tasks" --runs "$WORK/runs"
+}
+original plan > "$WORK/commands.jsonl"
+```
 
-# 2. Run 3 separate single-sample Harbor parity jobs on the 30-task subset
-#    (keep agent version, model ID, system prompt, and budgets matched with upstream)
-cd ../..
-for run in 1 2 3; do
-  harbor run -c src/swe-cc/run_swe-cc_parity.yaml --job-name "swe-cc-parity-run${run}"
-done
+The following commands incur inference and Docker costs. Pre-pull the 30
+SWE-bench instance images. Point `REPOS` at Git clones of the 12 projects named
+as in Verified with `/` replaced by `__`, each containing the task base commits.
+The [native guide](https://github.com/MichaelCao0/swe-cc-arxiv/blob/c594bf1da6aa27ff3916effe353bd30f5ab7d160/harbor_parity/README.md)
+documents the input layout, submission extraction and independent grading.
 
-# 3. Compute one pooled SWE-CC score per run (for mean ± sample SEM across runs)
-cd src/swe-cc
-for run in 1 2 3; do
-  uv run swe-cc-summarize "../../jobs/swe-cc-parity-run${run}"
+```bash
+uv venv --python 3.12 "$WORK/mini"
+uv pip install --python "$WORK/mini/bin/python" mini-swe-agent==2.4.5
+original generate --mini "$WORK/mini/bin/mini-extra"
+uv run --locked python parity/regrade.py --submitted --runs "$WORK/runs" \
+  --dataset "$SUBSET_JSONL" --out "$WORK/reports"
+original score --reports "$WORK/reports" --repos "$REPOS" --out "$WORK/native"
+
+for N in 1 2 3; do
+  harbor run -c "$WORK/aligned/round${N}.yaml" --override-memory-mb 1280
+  uv run --locked swe-cc-summarize "$WORK/aligned/jobs/swe-cc-aligned-r${N}"
 done
+```
+
+Each native summary in `$WORK/native/roundN/<instance_id>/` contributes one
+Resolve flag. Pool pass, fail and withheld counts across the 30 tasks before
+computing Compliance and Triggering. See [round counts](https://huggingface.co/datasets/MichaelCaoo/swe-cc-parity-experiments/blob/4370ae190e3909a4969c8467c1fd7882d6e41307/adapters/swe-cc/audit/rounds.csv).
+
+For historical graded runs, use the original subset JSONL and the saved
+`roundN/original/<instance_id>/` directories with `trajectory.json`, `patch.diff`,
+`swe_cc_summary.json` and `eval_report.json`. Replace `--original-hashes` with
+`--original-runs "$RUNS"` during preparation to check captured messages.
+Omit `--submitted` to use graded summaries as the source. The comparison
+command reads completed reports without Docker and exits with code 2 on gaps.
+
+```bash
+uv run --locked python parity/regrade.py --runs "$RUNS" --dataset "$SUBSET_JSONL" --out "$REPLAY_DIR"
+uv run --locked python parity/compare.py --runs "$RUNS" --dataset "$SUBSET_JSONL" --out "$REPLAY_DIR" --csv > comparison.csv
 ```
 
 ## Notes & Caveats
 
-- **Primary reward vs. policy compliance on Oracle runs**: Each task emits four metrics in `/logs/verifier/reward.json`: `reward`, `resolved`, `compliance_rate`, and `triggering_rate`. `reward` equals `resolved` (`1.0` when SWE-bench Verified functional tests pass and the compliance scorer completes cleanly, `0.0` otherwise), so Oracle verification confirms 100% functional solvability while exercising all 823 compliance checkers end-to-end. Historical SWE-bench Verified gold patches (authored 2016–2023) do not universally satisfy 2026 repository guidelines, and 18 upstream policies are flagged `by_construction=True` ("cannot be passed by any autonomous agent", paper §7); `swe_cc_summary.json` reports compliance both including and excluding `by_construction` policies.
+- **Oracle coverage.** The earlier 0.28.0 sweep resolved 495/500. An Astropy parametrized test ID mismatch and four Requests suites using external httpbin services account for the five exceptions described above. The [first 415 project totals](https://github.com/MichaelCao0/adapters/blob/f443cadd05634b006007157d0dd3d05ff5ed201b/src/swe-cc/README.md) and the [last 85 individual summaries](https://huggingface.co/datasets/MichaelCaoo/swe-cc-parity-experiments/tree/4370ae190e3909a4969c8467c1fd7882d6e41307/adapters/swe-cc/oracle) reconcile for every project. The first 415 individual summaries are unavailable. No full sweep was repeated after moving to SWE-bench 4.1.0.
+- **Prompts and execution order.** The registry tasks use the standard adapter instruction. The comparison uses the pinned upstream mini overlay in a separate directory, preserving issue line endings, submission protocol and observation templates. All 90 pairs had equal initial system and user content hashes. We reused the original submissions, independently replayed their patches and collected the aligned Harbor runs later. Earlier Harbor trials with different prompts are diagnostic only. The model ID is an alias. There was no common random seed.
+- **Independent scoring.** Six of 90 Original resolved flags changed on replay across Django 11749, Pylint 7277 and Sphinx 8595. One Sphinx rule changed from pass to fail after updating the test report. Its trigger status stayed the same. The verifier uses the SWE-bench 4.1.0 log parser with recorded task fields so it can parse without fetching environment setup requirements.
+- **Resources.** Original ran mini on the host with a Docker sandbox. Harbor ran mini locally within the task container, with a 1,280 MB override, one CPU and a package cache. The archived queue ran one task at a time with prebuilt images. On Pylint 7277, all three Harbor logs skipped `tests/test_self.py::TestRunTC::test_jobs_score` because it requires two CPUs. The required pass-to-pass test counted as failed. It passed in all Original logs. This affects Resolve and does not establish the cause of the Triggering gap.
+- **Usage.** The 180 trajectories record 137,359,229 tokens. Cost tracking returned zero with `ignore_errors`. A verified dollar cost is unavailable.
+- **Primary reward vs. policy compliance on Oracle runs**: Each task emits four metrics in `/logs/verifier/reward.json`: `reward`, `resolved`, `compliance_rate`, and `triggering_rate`. `reward` equals `resolved` (`1.0` when SWE-bench Verified functional tests pass and the compliance scorer completes cleanly, `0.0` otherwise), and the historical Oracle sweep resolved 495 of the 500 scored tasks. Historical SWE-bench Verified gold patches (authored 2016–2023) do not universally satisfy 2026 repository guidelines, and 18 upstream policies are flagged `by_construction=True` ("cannot be passed by any autonomous agent", paper §7); `swe_cc_summary.json` reports compliance both including and excluding `by_construction` policies.
 - **Network mode in Consolidated setting**: Upstream Docker runs isolate `consolidated` containers with `--network none` during the agent turn because the agent runner runs on the host. In Harbor, agents such as `claude-code`, `codex`, `openhands`, and `mini-swe-agent` execute inside the container and require outbound internet access to call model APIs, so `[agent] network_mode = "public"` is kept while `/rules/CONTRIBUTING_RULES.md` is mounted read-only (`chmod 444`) and the prompt directs the agent exclusively to that file.
 - **Micro-averaged vs. macro-averaged compliance**: Harbor's built-in job table averages per-task `compliance_rate` and `triggering_rate` (macro average across tasks). Upstream SWE-CC (`scripts/summarize.py`) pools all `(run, policy)` verdicts across runs (micro average: `sum(n_pass) / sum(n_pass + n_fail)`). Always use `uv run swe-cc-summarize <job_dir>` when comparing directly against upstream SWE-CC numbers.
 - **SWE-bench image architecture & disk footprint**: Base images are x86_64 (`swebench/sweb.eval.x86_64.*:latest`), matching Harbor's `swebench` adapter. Running all 500 tasks requires substantial Docker disk space (or a cloud backend such as Daytona) and ~1–2 GB per pulled SWE-bench image.
@@ -238,7 +311,7 @@ uv run --extra dev pytest -v
 - **High `n_withheld` or `parse_error` counts in `swe_cc_summary.json`**: Verify `/testbed` is a valid git repository containing `base_commit` (passed via `--repo-cache /testbed` to `grade.py`). Check `bundle_notes` in `/logs/verifier/swe_cc_summary.json` for reconstruction diagnostics.
 - **`has_pr_text: false` on a custom Harbor agent**: Confirm the agent emitted `PR SUBMISSION:` in an agent-authored message recorded under `/logs/agent/mini-swe-agent.trajectory.json`, `/logs/agent/trajectory.json`, or `/logs/agent/*.{txt,log,jsonl}`.
 - **Hugging Face rate limits or offline generation**: Pre-download `princeton-nlp/SWE-bench_Verified` to a local JSONL file and pass `--swebench-data-path <file.jsonl>` together with `--swe-cc-path <local-swe-cc-arxiv>`.
-- **Docker disk exhaustion on 500 SWE-bench images**: Set `environment.delete: true` in `run_swe-cc.yaml`, run `docker system prune -f` periodically, or execute on Daytona (`environment.type: daytona`).
+- **Docker disk exhaustion on 500 SWE-bench images**: Set `environment.delete: true` in `run_swe-cc.yaml`, monitor available disk space, or execute on Daytona (`environment.type: daytona`).
 
 ## Citation
 
