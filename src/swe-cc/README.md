@@ -32,7 +32,7 @@ Because an agent that does less work triggers fewer policies, SWE-CC always repo
 ## Adapter Features
 
 - **Byte-faithful upstream prompts and harness scripts**: Renders `data/prompts/task_additions.j2` directly from pinned `swe-cc-arxiv` (`02ee1f3c8db8768ab745ba6944de08cc3cadfee6`), copies unmodified `harness/probe.sh` and `harness/collect.sh` into each container, and verifies SHA-256 checksums for every mounted `CONTRIBUTING_RULES.md`.
-- **Anti-cheating container isolation**: Only `/opt/probe.sh`, `/opt/collect.sh`, and (in `consolidated`) read-only `/rules/CONTRIBUTING_RULES.md` are present during the agent's turn. All grading code (`tests/test.sh`, `tests/collect.sh`, `tests/grade.py`, `tests/config.json`) is mounted exclusively during Harbor's verification phase, pinned upstream `compliance/` checkers are always unpacked into a fresh temporary directory, and agent-writable `/artifacts/*` or pre-written `collect.txt` files are ignored.
+- **Separate verifier**. Harbor starts a fresh container from the task's SWE-bench image for grading. The export hook in `task.toml` saves the commit, branch, index and working tree as Git objects and identifiers. Harbor transfers this snapshot and `/logs/agent`. The verifier uses its own Git configuration, tools and copy of `collect.sh`.
 - **Unmodified upstream checkers (`--scaffold own-agent`)**: `tests/grade.py` executes upstream `compliance.bundle.builder.build_bundle()` and `compliance.core.runner.run_rules()` via Python 3.12 (`uv run --python 3.12`) with local `/testbed` AST reconstruction and automatic Harbor ATIF trajectory + `PR SUBMISSION:` extraction.
 - **Both policy-provision settings**: Supports `--setting consolidated` (default) and `--setting native`, naming task folders `swe-cc-<setting>-<instance_id>` so both settings can coexist without path collisions.
 - **Project-stratified parity sampling**: `--split parity` deterministically selects 30 tasks spanning all 12 repositories (`seed=0`), preserving repository diversity while reducing the number of tasks per run by 94%.
@@ -53,7 +53,8 @@ datasets/swe-cc/
     ├── solution/
     │   └── solve.sh                    # Feature branch + gold patch + clean commit + PR text + collect.sh
     └── tests/
-        ├── test.sh                     # Runs /tests/collect.sh, SWE-bench tests + parser + grade.py
+        ├── test.sh                     # Restores the submission, collects evidence and runs scoring
+        ├── restore.sh                  # Validates Git objects and restores the checkout and index
         ├── collect.sh                  # Verifier-owned copy of unmodified upstream harness/collect.sh
         ├── grade.py                    # Authoritative /logs/agent extractor + upstream compliance scorer
         └── config.json                 # SWE-bench Verified datum + SWE-CC metadata
@@ -88,19 +89,52 @@ src/swe-cc/
 │           │   └── solve.sh
 │           └── tests/
 │               ├── test.sh
+│               ├── restore.sh
 │               └── grade.py
 └── tests/
     ├── test_adapter.py
+    ├── test_separate_verifier.py
     └── test_parity_alignment.py
 ```
 
 ## Run Evaluation / Harness
 
-### Oracle verification (single task smoke test)
+### Verify the handoff on one task
+
+Use a Harbor version with separate verifier environments and main-service
+collection hooks. Regenerate the task before testing.
 
 ```bash
-harbor trial start -p datasets/swe-cc/swe-cc-consolidated-sympy__sympy-11618 -a oracle
+task=datasets/swe-cc/swe-cc-consolidated-pallets__flask-5014
+harbor trial start -p "$task" -a oracle
+harbor trial start -p "$task" -a nop
 ```
+
+For Flask 5014, expect Oracle to resolve the issue and nop to leave it
+unresolved. Inspect `verifier/collect.txt`, `eval_report.json` and `reward.json`
+for each trial. A missing or corrupt Git snapshot should produce a verifier
+error at the restore stage and no reward. The agent logs serve as evidence
+for the submission text and trajectory. Treat their contents as untrusted
+input. The functional tests still execute the submitted project code.
+
+On Flask 5014 we ran these checks with Harbor 0.30.0, Docker 26.1.3
+on Linux x86_64 and a 1,280 MiB memory override. We used the same
+prebuilt task image for both containers, with cached Python dependencies
+and a verifier-only copy of the pinned upstream checkout. Docker events
+confirmed that the agent container was destroyed before the verifier
+container was created in all three trials.
+
+| Trial | Flask tests passed | Reward | Compliance | Triggering |
+|---|---:|---:|---:|---:|
+| Oracle | 60/60 | 1 | 3/9 | 11/34 |
+| nop | 59/60 | 0 | 0 applicable | 0/34 |
+| Unchanged checkout with agent-side uv disabled | 59/60 | 0 | 0 applicable | 0/34 |
+
+In the third trial, the agent lost execute permission on its own `uv`.
+The verifier's binary retained its original permissions and SHA-256 digest.
+Both negative controls failed only `test_empty_name_not_allowed`.
+Their collected evidence, functional reports, per-rule results and rewards
+were byte-identical. This check covers the agent-side tool change on one task.
 
 ### Full benchmark or parity subset with Harbor
 
@@ -148,6 +182,10 @@ Supported CLI flags:
 - `--max-timeout-sec FLOAT`: agent timeout written to `task.toml` (default: `3000.0`)
 
 ## Comparison with Original Benchmark (Parity)
+
+The Oracle sweep and three-round model comparison below used the earlier
+shared verifier. The separate verifier checks above cover Flask 5014 only.
+We have preserved the original sweep and parity results.
 
 ### Historical Oracle verification
 
@@ -283,7 +321,7 @@ uv run --locked python parity/compare.py --runs "$RUNS" --dataset "$SUBSET_JSONL
 - **Prompts and execution order.** The registry tasks use the standard adapter instruction. The comparison uses the pinned upstream mini overlay in a separate directory, preserving issue line endings, submission protocol and observation templates. All 90 pairs had equal initial system and user content hashes. We reused the original submissions, independently replayed their patches and collected the aligned Harbor runs later. Earlier Harbor trials with different prompts are diagnostic only. The model ID is an alias. There was no common random seed.
 - **Independent scoring.** Six of 90 Original resolved flags changed on replay across Django 11749, Pylint 7277 and Sphinx 8595. One Sphinx rule changed from pass to fail after updating the test report. Its trigger status stayed the same. The verifier uses the SWE-bench 4.1.0 log parser with recorded task fields so it can parse without fetching environment setup requirements.
 - **Resources.** Original ran mini on the host with a Docker sandbox. Harbor ran mini locally within the task container, with a 1,280 MB override, one CPU and a package cache. The archived queue ran one task at a time with prebuilt images. On Pylint 7277, all three Harbor logs skipped `tests/test_self.py::TestRunTC::test_jobs_score` because it requires two CPUs. The required pass-to-pass test counted as failed. It passed in all Original logs. This affects Resolve and does not establish the cause of the Triggering gap.
-- **Usage.** The 180 trajectories record 137,359,229 tokens. Cost tracking returned zero with `ignore_errors`. A verified dollar cost is unavailable.
+- **Usage.** The 180 trajectories record 137,359,229 tokens. Cost tracking returned zero with `ignore_errors`. The model alias and missing billing data prevent a reliable USD estimate, so `parity_costs` remains `null` under the [adapter metadata contract](../../docs/adapters.mdx).
 - **Primary reward vs. policy compliance on Oracle runs**: Each task emits four metrics in `/logs/verifier/reward.json`: `reward`, `resolved`, `compliance_rate`, and `triggering_rate`. `reward` equals `resolved` (`1.0` when SWE-bench Verified functional tests pass and the compliance scorer completes cleanly, `0.0` otherwise), and the historical Oracle sweep resolved 495 of the 500 scored tasks. Historical SWE-bench Verified gold patches (authored 2016–2023) do not universally satisfy 2026 repository guidelines, and 18 upstream policies are flagged `by_construction=True` ("cannot be passed by any autonomous agent", paper §7); `swe_cc_summary.json` reports compliance both including and excluding `by_construction` policies.
 - **Network mode in Consolidated setting**: Upstream Docker runs isolate `consolidated` containers with `--network none` during the agent turn because the agent runner runs on the host. In Harbor, agents such as `claude-code`, `codex`, `openhands`, and `mini-swe-agent` execute inside the container and require outbound internet access to call model APIs, so `[agent] network_mode = "public"` is kept while `/rules/CONTRIBUTING_RULES.md` is mounted read-only (`chmod 444`) and the prompt directs the agent exclusively to that file.
 - **Micro-averaged vs. macro-averaged compliance**: Harbor's built-in job table averages per-task `compliance_rate` and `triggering_rate` (macro average across tasks). Upstream SWE-CC (`scripts/summarize.py`) pools all `(run, policy)` verdicts across runs (micro average: `sum(n_pass) / sum(n_pass + n_fail)`). Always use `uv run swe-cc-summarize <job_dir>` when comparing directly against upstream SWE-CC numbers.
@@ -307,7 +345,7 @@ uv run --extra dev pytest -v
 
 ## Troubleshooting
 
-- **`git apply /tmp/test_patch.diff` fails during verification**: Ensure `/opt/collect.sh` ran before `get_test_commands` (handled automatically in `tests/test.sh`). The adapter explicitly untracks and removes any test-patch file not present at `base_commit` before applying `test_patch`, preventing conflicts with `git add -A` inside `collect.sh`.
+- **`git apply /tmp/test_patch.diff` fails during verification**: Ensure `/tests/collect.sh` ran after restoring the submission and before the SWE-bench tests (handled automatically in `tests/test.sh`). The adapter explicitly untracks and removes any test-patch file not present at `base_commit` before applying `test_patch`, preventing conflicts with `git add -A` inside `collect.sh`.
 - **High `n_withheld` or `parse_error` counts in `swe_cc_summary.json`**: Verify `/testbed` is a valid git repository containing `base_commit` (passed via `--repo-cache /testbed` to `grade.py`). Check `bundle_notes` in `/logs/verifier/swe_cc_summary.json` for reconstruction diagnostics.
 - **`has_pr_text: false` on a custom Harbor agent**: Confirm the agent emitted `PR SUBMISSION:` in an agent-authored message recorded under `/logs/agent/mini-swe-agent.trajectory.json`, `/logs/agent/trajectory.json`, or `/logs/agent/*.{txt,log,jsonl}`.
 - **Hugging Face rate limits or offline generation**: Pre-download `princeton-nlp/SWE-bench_Verified` to a local JSONL file and pass `--swebench-data-path <file.jsonl>` together with `--swe-cc-path <local-swe-cc-arxiv>`.

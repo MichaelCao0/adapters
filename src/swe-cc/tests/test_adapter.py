@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -172,6 +174,9 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     assert parsed["metadata"]["setting"] == "consolidated"
     assert parsed["metadata"]["n_policies"] == 142
     assert parsed["metadata"]["source_commit"] == SWE_CC_COMMIT
+    assert parsed["verifier"]["environment_mode"] == "separate"
+    assert parsed["artifacts"] == ["/tmp/swe-cc-submission", "/logs/agent"]
+    assert "{base_commit}" not in parsed["verifier"]["collect"][0]["command"]
 
     # Validate instruction includes upstream consolidated rules path verbatim
     # without adding Harbor-only /artifacts notes or leaking upstream instance_id.
@@ -191,14 +196,18 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     for task_dir in paths_con:
         test_sh_text = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
         assert "rm -f /logs/verifier/reward.json" in test_sh_text
-        assert "bash /tests/collect.sh" in test_sh_text
+        assert test_sh_text.index("bash /tests/restore.sh") < test_sh_text.index("bash /tests/collect.sh")
         assert 'mktemp -d /tmp/swe-cc-verifier.XXXXXX' in test_sh_text
         assert 'uv run --no-project "$PARSER_PY"' in test_sh_text
         assert "uv run --no-project --python 3.12 /tests/grade.py" in test_sh_text
         solve_sh_text = (task_dir / "solution" / "solve.sh").read_text(encoding="utf-8")
         assert "PR SUBMISSION:" in solve_sh_text
         assert "/artifacts/pr_description.md" not in solve_sh_text
-        for script in (task_dir / "solution" / "solve.sh", task_dir / "tests" / "test.sh"):
+        for script in (
+            task_dir / "solution" / "solve.sh",
+            task_dir / "tests" / "test.sh",
+            task_dir / "tests" / "restore.sh",
+        ):
             res = subprocess.run(["bash", "-n", str(script)], check=False, capture_output=True, text=True)
             assert res.returncode == 0, f"bash -n failed for {script}: {res.stderr}"
 
@@ -221,6 +230,9 @@ def test_generate_consolidated_and_native_tasks(tmp_path: Path) -> None:
     )
     adapter_nat.run()
     nat_dir = out_nat / "swe-cc-native-sympy__sympy-11618"
+    native = tomllib.loads((nat_dir / "task.toml").read_text(encoding="utf-8"))
+    assert native["verifier"] == parsed["verifier"]
+    assert native["artifacts"] == parsed["artifacts"]
     assert not (nat_dir / "environment" / "CONTRIBUTING_RULES.md").exists()
     nat_df = (nat_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
     assert 'RUN_CONDITION="naive"' in nat_df
@@ -701,16 +713,40 @@ def test_negative_control_missing_or_malformed_eval_report(tmp_path: Path) -> No
         assert err["stage"] == "swebench_parser"
 
 
+def _sandbox_verifier(root: Path) -> str:
+    """Redirect each absolute container path once, including the verifier's uv."""
+    paths = {
+        "/root/.local/bin": root / "bin",
+        "/logs/verifier": root / "logs/verifier",
+        "/logs/agent": root / "logs/agent",
+        "/artifacts": root / "artifacts",
+        "/tests": root / "tests",
+        "/tmp": root / "tmp",
+        "/opt": root / "opt",
+        "/testbed": root / "testbed",
+    }
+    pattern = re.compile("|".join(map(re.escape, paths)))
+    template = TEMPLATE_GRADE_PY.with_name("test.sh").read_text(encoding="utf-8")
+    return pattern.sub(lambda match: str(paths[match.group()]), template)
+
+
+def test_missing_submission_cannot_reuse_prior_reward(tmp_path: Path) -> None:
+    verifier = tmp_path / "logs/verifier"
+    for path in (verifier, tmp_path / "tests", tmp_path / "tmp", tmp_path / "testbed"):
+        path.mkdir(parents=True)
+    for name in ("reward.json", "reward.txt", "eval_report.json"):
+        (verifier / name).write_text("stale", encoding="utf-8")
+    shutil.copy2(TEMPLATE_GRADE_PY.with_name("restore.sh"), tmp_path / "tests")
+    script = _sandbox_verifier(tmp_path).replace("{test_commands}", "exit 0")
+    proc = subprocess.run(["bash", "-c", script], check=False, capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert json.loads((verifier / "verifier_error.json").read_text())["stage"] == "restore"
+    assert not list(verifier.glob("reward.*"))
+    assert not (verifier / "eval_report.json").exists()
+
+
 def test_negative_control_test_sh_checker_download_and_startup_failure(tmp_path: Path) -> None:
     """Negative control 2b: test.sh fails non-zero without writing reward.json on infra errors."""
-    test_sh_template = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "swe_cc"
-        / "task-template"
-        / "tests"
-        / "test.sh"
-    ).read_text(encoding="utf-8")
 
     def run_sandbox_test_sh(
         name: str, *, uv_script: str, curl_script: str, prestage_checkers: bool
@@ -743,20 +779,8 @@ def test_negative_control_test_sh_checker_download_and_startup_failure(tmp_path:
         curl_bin.write_text("#!/bin/bash\n" + curl_script + "\n", encoding="utf-8")
         curl_bin.chmod(0o755)
 
-        # Redirect container root paths to tmp_path sandbox in a single pass
-        # (before injecting {test_commands}) so paths containing `/tmp` are never double-replaced.
-        import re
-
-        repl_map = {
-            "/logs/verifier": str(verifier_dir),
-            "/logs/agent": str(agent_dir),
-            "/artifacts": str(artifacts_dir),
-            "/tests": str(tests_dir),
-            "/tmp": str(tmp_dir),
-            "/opt": str(opt_dir),
-        }
-        pattern = re.compile("|".join(re.escape(k) for k in sorted(repl_map, key=len, reverse=True)))
-        rendered = pattern.sub(lambda m: repl_map[m.group(0)], test_sh_template)
+        (tests_dir / "restore.sh").write_text("exit 0\n", encoding="utf-8")
+        rendered = _sandbox_verifier(root)
         rendered = rendered.replace(
             "{test_commands}",
             f'LOG_FILE="{tmp_dir}/test.log"\nexport LOG_FILE\necho "dummy test output" > "$LOG_FILE"',
@@ -1053,16 +1077,6 @@ def test_grade_ignores_agent_writable_artifacts(tmp_path: Path) -> None:
 def test_test_sh_hardening_against_planted_tmp_and_agent_test_failures(tmp_path: Path) -> None:
     """Verify test.sh ignores planted /tmp checkers + /opt/collect.txt and scores agent install failures as 0."""
     import os
-    import re
-
-    test_sh_template = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "swe_cc"
-        / "task-template"
-        / "tests"
-        / "test.sh"
-    ).read_text(encoding="utf-8")
 
     def build_and_run(name: str, *, test_commands_body: str, uv_script: str, curl_script: str, prestage: bool) -> tuple[int, Path, Path]:
         root = tmp_path / name
@@ -1098,16 +1112,8 @@ def test_test_sh_hardening_against_planted_tmp_and_agent_test_failures(tmp_path:
         curl_bin.write_text("#!/bin/bash\n" + curl_script + "\n", encoding="utf-8")
         curl_bin.chmod(0o755)
 
-        repl_map = {
-            "/logs/verifier": str(verifier_dir),
-            "/logs/agent": str(agent_dir),
-            "/artifacts": str(artifacts_dir),
-            "/tests": str(tests_dir),
-            "/tmp": str(tmp_dir),
-            "/opt": str(opt_dir),
-        }
-        pattern = re.compile("|".join(re.escape(k) for k in sorted(repl_map, key=len, reverse=True)))
-        rendered = pattern.sub(lambda m: repl_map[m.group(0)], test_sh_template)
+        (tests_dir / "restore.sh").write_text("exit 0\n", encoding="utf-8")
+        rendered = _sandbox_verifier(root)
         rendered = rendered.replace("{test_commands}", test_commands_body).replace(
             "{source_commit}", SWE_CC_COMMIT
         )
@@ -1167,16 +1173,6 @@ def test_test_sh_hardening_against_planted_tmp_and_agent_test_failures(tmp_path:
 def test_test_sh_start_head_skips_swebench_setup_commit_only(tmp_path: Path) -> None:
     """Verify test.sh advances START_HEAD past SWE-bench's setup commit but ignores forged /opt/run_meta.sh."""
     import os
-    import re
-
-    test_sh_template = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "swe_cc"
-        / "task-template"
-        / "tests"
-        / "test.sh"
-    ).read_text(encoding="utf-8")
 
     def run_collect_stage(name: str, *, with_swebench_commit: bool) -> tuple[str, str, str]:
         root = tmp_path / name
@@ -1267,17 +1263,8 @@ def test_test_sh_start_head_skips_swebench_setup_commit_only(tmp_path: Path) -> 
         )
         uv_bin.chmod(0o755)
 
-        repl_map = {
-            "/logs/verifier": str(verifier_dir),
-            "/logs/agent": str(agent_dir),
-            "/artifacts": str(artifacts_dir),
-            "/tests": str(tests_dir),
-            "/tmp": str(tmp_dir),
-            "/opt": str(opt_dir),
-            "/testbed": str(repo),
-        }
-        pattern = re.compile("|".join(re.escape(k) for k in sorted(repl_map, key=len, reverse=True)))
-        rendered = pattern.sub(lambda m: repl_map[m.group(0)], test_sh_template)
+        (tests_dir / "restore.sh").write_text("exit 0\n", encoding="utf-8")
+        rendered = _sandbox_verifier(root)
         rendered = rendered.replace("{test_commands}", "true").replace("{source_commit}", SWE_CC_COMMIT)
         script_path = root / "run_test.sh"
         script_path.write_text(rendered, encoding="utf-8")
